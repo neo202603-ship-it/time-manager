@@ -72,11 +72,13 @@ Expected: `compound-engineering-plugin` appears in the marketplace list, and `co
 
 - [ ] **Step 5: Verify the installed skill payload**
 
-Resolve the installed plugin path from `codex plugin list`, then run:
+Use the `installedPath` returned by the successful install command, then run:
 
 ```bash
-PLUGIN_PATH="$(codex plugin list | awk '$1 == "compound-engineering@compound-engineering-plugin" {print $NF}')"
-test -n "$PLUGIN_PATH"
+PLUGIN_PATH=/Users/neo/.codex/plugins/cache/compound-engineering-plugin/compound-engineering/3.19.0
+test -f "$PLUGIN_PATH/skills/ce-compound/SKILL.md"
+test -f "$PLUGIN_PATH/skills/ce-compound/scripts/validate-frontmatter.py"
+test -f "$PLUGIN_PATH/skills/ce-compound/scripts/validate-doc-claims.py"
 rg -n '^name: ce-compound$|mode:headless|docs/solutions' "$PLUGIN_PATH/skills/ce-compound/SKILL.md"
 ```
 
