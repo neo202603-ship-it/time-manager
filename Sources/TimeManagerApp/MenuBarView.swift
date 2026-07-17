@@ -144,7 +144,7 @@ struct MenuBarView: View {
                 .keyboardShortcut("d", modifiers: .command)
 
             Spacer()
-            Button("종료") { NSApplication.shared.terminate(nil) }
+            Button("종료") { model.requestQuit() }
                 .keyboardShortcut("q", modifiers: .command)
         }
         .buttonStyle(.bordered)

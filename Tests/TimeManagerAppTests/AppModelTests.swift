@@ -21,6 +21,7 @@ final class AppModelTests: XCTestCase {
             loginItemPreferences: loginPreferences,
             browserAccess: browser,
             onboardingCompleted: false,
+            sessionLifecycle: makeDiagnostics().lifecycle,
             installsLifecycleObservers: false
         )
         XCTAssertFalse(model.onboardingCompleted)
@@ -143,6 +144,7 @@ final class AppModelTests: XCTestCase {
             loadStatistics: { _ in
                 AppStatisticsSnapshot(today: expectedToday, week: expectedWeek)
             },
+            sessionLifecycle: makeDiagnostics().lifecycle,
             installsLifecycleObservers: false
         )
 
@@ -152,6 +154,63 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.today, expectedToday)
         XCTAssertEqual(model.week, expectedWeek)
         await model.shutdown()
+    }
+
+    func testStartupPublishesRecoveredTerminationWarningAndHistory() async {
+        let recovered = makeRecoveredSession()
+        let diagnostics = makeDiagnostics(recoveredOnStart: recovered)
+        let model = makeModel(sessionLifecycle: diagnostics.lifecycle)
+
+        model.start()
+        await model.waitForStartup()
+
+        XCTAssertEqual(model.terminationWarning, recovered)
+        XCTAssertEqual(model.sessionHistory.first, recovered)
+        await model.shutdown(reason: .systemTermination)
+        let finishReasons = await diagnostics.store.finishReasons
+        XCTAssertEqual(finishReasons, [.systemTermination])
+    }
+
+    func testDismissAcknowledgesWarningAndDeleteKeepsCurrentSession() async {
+        let recovered = makeRecoveredSession()
+        let diagnostics = makeDiagnostics(recoveredOnStart: recovered)
+        let model = makeModel(sessionLifecycle: diagnostics.lifecycle)
+        model.start()
+        await model.waitForStartup()
+
+        await model.dismissTerminationWarning()
+        XCTAssertNil(model.terminationWarning)
+        let acknowledgedIDs = await diagnostics.store.acknowledgedIDs
+        XCTAssertEqual(acknowledgedIDs, [recovered.id])
+
+        await model.deleteSessionDiagnostics()
+        XCTAssertTrue(model.sessionHistory.filter { $0.endedAt != nil }.isEmpty)
+        XCTAssertEqual(model.sessionHistory.count, 1)
+        await model.shutdown(reason: .systemTermination)
+    }
+
+    func testDiagnosticStartupFailureDoesNotBlockTracking() async {
+        let diagnostics = makeDiagnostics(shouldFail: true)
+        let model = makeModel(sessionLifecycle: diagnostics.lifecycle)
+
+        model.start()
+        await model.waitForStartup()
+
+        XCTAssertTrue(model.isTracking)
+        XCTAssertEqual(model.sessionDiagnosticMessage, "종료 진단 기록을 사용할 수 없습니다.")
+        await model.shutdown(reason: .systemTermination)
+    }
+
+    func testDiagnosticLogFailureDoesNotBlockTrackingAndPublishesMessage() async {
+        let diagnostics = makeDiagnostics(logWriteFails: true)
+        let model = makeModel(sessionLifecycle: diagnostics.lifecycle)
+
+        model.start()
+        await model.waitForStartup()
+
+        XCTAssertTrue(model.isTracking)
+        XCTAssertEqual(model.sessionDiagnosticMessage, "진단 로그 파일을 갱신하지 못했습니다.")
+        await model.shutdown(reason: .systemTermination)
     }
 
     func testVisibleStatisticsAdvanceForOpenIntervalWithoutPersistenceOrDoubleCount() async throws {
@@ -175,6 +234,7 @@ final class AppModelTests: XCTestCase {
                 let today = statistics.today(now: now, intervals: intervals, rules: [])
                 return AppStatisticsSnapshot(today: today, week: [today])
             },
+            sessionLifecycle: makeDiagnostics().lifecycle,
             installsLifecycleObservers: false
         )
         await monitor.tick()
@@ -202,10 +262,12 @@ final class AppModelTests: XCTestCase {
         let writer = CancellationAwareDelayedWriter()
         let clock = AppFakeClock()
         let monitor = makeMonitor(writer: writer, clock: clock)
+        let diagnostics = makeDiagnostics()
         let model = AppModel(
             monitor: monitor,
             calendar: utcCalendar,
             loadStatistics: { _ in nil },
+            sessionLifecycle: diagnostics.lifecycle,
             installsLifecycleObservers: false
         )
         await monitor.tick()
@@ -215,7 +277,7 @@ final class AppModelTests: XCTestCase {
         let completion = AppCompletionProbe()
 
         let shutdown = Task { @MainActor in
-            await model.shutdown()
+            await model.shutdown(reason: .userQuit)
             await completion.markCompleted()
         }
         await writer.waitUntilFlushStarted()
@@ -228,6 +290,12 @@ final class AppModelTests: XCTestCase {
         await shutdown.value
         let completedAfterPersistence = await completion.value
         XCTAssertTrue(completedAfterPersistence)
+        let reasonsAfterUserQuit = await diagnostics.store.finishReasons
+        XCTAssertEqual(reasonsAfterUserQuit, [.userQuit])
+
+        await model.shutdown(reason: .systemTermination)
+        let reasonsAfterRepeatedShutdown = await diagnostics.store.finishReasons
+        XCTAssertEqual(reasonsAfterRepeatedShutdown, [.userQuit])
     }
 
     func testSavingRulePersistsAndRefreshesPublishedRules() async {
@@ -243,6 +311,7 @@ final class AppModelTests: XCTestCase {
             upsertRule: { await recorder.record(rule: $0) },
             deleteRule: { _, _ in },
             deleteAllActivity: {},
+            sessionLifecycle: makeDiagnostics().lifecycle,
             installsLifecycleObservers: false
         )
 
@@ -267,6 +336,7 @@ final class AppModelTests: XCTestCase {
             upsertRule: { _ in },
             deleteRule: { _, _ in },
             deleteAllActivity: { await recorder.recordActivityDeletion() },
+            sessionLifecycle: makeDiagnostics().lifecycle,
             installsLifecycleObservers: false
         )
 
@@ -291,6 +361,7 @@ final class AppModelTests: XCTestCase {
                 AppStatisticsSnapshot(today: emptySummary, week: [], rules: [])
             },
             deleteAllActivity: { await writer.deleteAll() },
+            sessionLifecycle: makeDiagnostics().lifecycle,
             installsLifecycleObservers: false
         )
         model.start()
@@ -319,6 +390,7 @@ final class AppModelTests: XCTestCase {
             calendar: utcCalendar,
             loadStatistics: { _ in nil },
             deleteAllActivity: { await recorder.recordActivityDeletion() },
+            sessionLifecycle: makeDiagnostics().lifecycle,
             installsLifecycleObservers: false
         )
         let initialPause = await monitor.pause(flushTimeout: .milliseconds(1))
@@ -332,14 +404,20 @@ final class AppModelTests: XCTestCase {
     }
 
     func testShutdownBudgetSurfacesLocalizedPersistenceFailure() async {
+        let diagnostics = makeDiagnostics()
         let model = AppModel(
             monitor: makeMonitor(writer: AppPermanentlyFailingFlushWriter()),
             calendar: utcCalendar,
             loadStatistics: { _ in nil },
+            sessionLifecycle: diagnostics.lifecycle,
             installsLifecycleObservers: false
         )
-        await model.shutdown()
+        model.start()
+        await model.waitForStartup()
+        await model.shutdown(reason: .systemTermination)
         XCTAssertEqual(model.operationErrorMessage, "종료 전 활동 저장이 지연되어 백그라운드 재시도 대기 중입니다.")
+        let finishReasons = await diagnostics.store.finishReasons
+        XCTAssertEqual(finishReasons, [.persistenceDelayed])
     }
 
     func testRuleRowModelSynchronizesCandidateAndRollsBackRejectedSave() async {
@@ -402,7 +480,8 @@ final class AppModelTests: XCTestCase {
         loginItems: any LoginItemManaging = FakeLoginItemManager(status: .notRegistered),
         loginItemPreferences: any LoginItemPreferenceStoring = MemoryLoginItemPreferenceStore(),
         browserAccess: any BrowserAccessRequesting = FakeBrowserAccessRequester(),
-        domainTrackingEnabled: Bool = true
+        domainTrackingEnabled: Bool = true,
+        sessionLifecycle: AppSessionLifecycle? = nil
     ) -> AppModel {
         AppModel(
             monitor: makeMonitor(writer: AppMemoryWriter()),
@@ -412,7 +491,40 @@ final class AppModelTests: XCTestCase {
             loginItemPreferences: loginItemPreferences,
             browserAccess: browserAccess,
             domainTrackingEnabled: domainTrackingEnabled,
+            sessionLifecycle: sessionLifecycle ?? makeDiagnostics().lifecycle,
             installsLifecycleObservers: false
+        )
+    }
+
+    private func makeRecoveredSession() -> AppSessionRecord {
+        AppSessionRecord(
+            id: UUID(),
+            startedAt: Date(timeIntervalSince1970: 1_000),
+            endedAt: Date(timeIntervalSince1970: 2_000),
+            terminationReason: .abnormalInferred,
+            appVersion: "0.9",
+            buildVersion: "9",
+            diagnosticAcknowledged: false
+        )
+    }
+
+    private func makeDiagnostics(
+        recoveredOnStart: AppSessionRecord? = nil,
+        shouldFail: Bool = false,
+        logWriteFails: Bool = false
+    ) -> AppDiagnosticsFixture {
+        let store = AppSessionMemoryStore(
+            recoveredOnStart: recoveredOnStart,
+            shouldFail: shouldFail
+        )
+        return AppDiagnosticsFixture(
+            lifecycle: AppSessionLifecycle(
+                store: store,
+                logWriter: AppSessionLogWriter(shouldFail: logWriteFails),
+                appVersion: "1.0",
+                buildVersion: "10"
+            ),
+            store: store
         )
     }
 
@@ -595,4 +707,108 @@ private actor AppMutationRecorder {
 
     func record(rule: Rule) { savedRule = rule }
     func recordActivityDeletion() { activityDeletionCount += 1 }
+}
+
+private struct AppDiagnosticsFixture {
+    let lifecycle: AppSessionLifecycle
+    let store: AppSessionMemoryStore
+}
+
+private enum AppSessionStoreError: Error {
+    case expected
+}
+
+private actor AppSessionLogWriter: SessionDiagnosticLogWriting {
+    private let shouldFail: Bool
+
+    init(shouldFail: Bool) {
+        self.shouldFail = shouldFail
+    }
+
+    func synchronize(records: [AppSessionRecord]) throws {
+        if shouldFail { throw AppSessionStoreError.expected }
+    }
+}
+
+private actor AppSessionMemoryStore: AppSessionStoring {
+    private var records: [AppSessionRecord] = []
+    private let recoveredOnStart: AppSessionRecord?
+    private let shouldFail: Bool
+    private(set) var acknowledgedIDs: [UUID] = []
+    private(set) var finishReasons: [AppTerminationReason] = []
+
+    init(recoveredOnStart: AppSessionRecord?, shouldFail: Bool) {
+        self.recoveredOnStart = recoveredOnStart
+        self.shouldFail = shouldFail
+    }
+
+    func startSession(
+        id: UUID,
+        startedAt: Date,
+        appVersion: String,
+        buildVersion: String,
+        policy: AppSessionRetentionPolicy
+    ) throws -> AppSessionStartResult {
+        try checkFailure()
+        if let recoveredOnStart { records.append(recoveredOnStart) }
+        let current = AppSessionRecord(
+            id: id,
+            startedAt: startedAt,
+            endedAt: nil,
+            terminationReason: nil,
+            appVersion: appVersion,
+            buildVersion: buildVersion,
+            diagnosticAcknowledged: false
+        )
+        records.append(current)
+        return AppSessionStartResult(current: current, recovered: recoveredOnStart)
+    }
+
+    func finishSession(id: UUID, endedAt: Date, reason: AppTerminationReason) throws {
+        try checkFailure()
+        finishReasons.append(reason)
+        guard let index = records.firstIndex(where: { $0.id == id }), records[index].endedAt == nil else {
+            return
+        }
+        let record = records[index]
+        records[index] = AppSessionRecord(
+            id: record.id,
+            startedAt: record.startedAt,
+            endedAt: endedAt,
+            terminationReason: reason,
+            appVersion: record.appVersion,
+            buildVersion: record.buildVersion,
+            diagnosticAcknowledged: record.diagnosticAcknowledged
+        )
+    }
+
+    func sessions() throws -> [AppSessionRecord] {
+        try checkFailure()
+        return records
+    }
+
+    func acknowledgeSession(id: UUID) throws {
+        try checkFailure()
+        acknowledgedIDs.append(id)
+        guard let index = records.firstIndex(where: { $0.id == id }) else { return }
+        let record = records[index]
+        records[index] = AppSessionRecord(
+            id: record.id,
+            startedAt: record.startedAt,
+            endedAt: record.endedAt,
+            terminationReason: record.terminationReason,
+            appVersion: record.appVersion,
+            buildVersion: record.buildVersion,
+            diagnosticAcknowledged: true
+        )
+    }
+
+    func deleteCompletedSessions() throws {
+        try checkFailure()
+        records.removeAll { $0.endedAt != nil }
+    }
+
+    private func checkFailure() throws {
+        if shouldFail { throw AppSessionStoreError.expected }
+    }
 }

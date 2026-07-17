@@ -19,6 +19,9 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var onboardingCompleted: Bool
     @Published public private(set) var writerHealth = ActivityWriterHealth(pendingCount: 0, retryCount: 0, droppedCount: 0)
     @Published public private(set) var domainTrackingEnabled: Bool
+    @Published public private(set) var terminationWarning: AppSessionRecord?
+    @Published public private(set) var sessionHistory: [AppSessionRecord] = []
+    @Published public private(set) var sessionDiagnosticMessage: String?
 
     private static let onboardingKey = "privacyOnboardingCompleted"
     private static let domainTrackingKey = "browserDomainTrackingEnabled"
@@ -31,6 +34,7 @@ public final class AppModel: ObservableObject {
     private let loginItems: any LoginItemManaging
     private let loginItemPreferences: any LoginItemPreferenceStoring
     private let browserAccess: any BrowserAccessRequesting
+    private let sessionLifecycle: AppSessionLifecycle
     private let calendar: Calendar
     private var lifecycle: AppLifecycleCoordinator<ActivityMonitorState>?
 
@@ -62,13 +66,23 @@ public final class AppModel: ObservableObject {
                 pollInterval: ProductMetadata.pollInterval,
                 domainTrackingEnabled: domainTrackingEnabled
             )
+            let diagnosticURL = applicationSupport
+                .appendingPathComponent("diagnostics", isDirectory: true)
+                .appendingPathComponent("session-termination.jsonl")
+            let sessionLifecycle = AppSessionLifecycle(
+                store: store,
+                logWriter: JSONLSessionDiagnosticLogWriter(fileURL: diagnosticURL),
+                appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown",
+                buildVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+            )
 
             let model = AppModel(
                 monitor: monitor,
                 writer: writer,
                 store: store,
                 statistics: StatisticsService(calendar: calendar, classifier: classifier),
-                calendar: calendar
+                calendar: calendar,
+                sessionLifecycle: sessionLifecycle
             )
             if model.onboardingCompleted { model.start() }
             return model
@@ -80,7 +94,8 @@ public final class AppModel: ObservableObject {
         writer: RetryingActivityWriter,
         store: any ActivityStoring,
         statistics: StatisticsService,
-        calendar: Calendar
+        calendar: Calendar,
+        sessionLifecycle: AppSessionLifecycle
     ) {
         let loader = StatisticsLoader(
             writer: writer,
@@ -102,6 +117,7 @@ public final class AppModel: ObservableObject {
             deleteAllActivity: { try await store.deleteAllActivity() },
             onboardingCompleted: onboardingCompleted,
             domainTrackingEnabled: domainTrackingEnabled,
+            sessionLifecycle: sessionLifecycle,
             installsLifecycleObservers: true
         )
         let model = self
@@ -124,6 +140,7 @@ public final class AppModel: ObservableObject {
         browserAccess: any BrowserAccessRequesting = AppleEventBrowserAccessRequester(),
         onboardingCompleted: Bool = true,
         domainTrackingEnabled: Bool = true,
+        sessionLifecycle: AppSessionLifecycle,
         installsLifecycleObservers: Bool
     ) {
         self.monitor = monitor
@@ -135,6 +152,7 @@ public final class AppModel: ObservableObject {
         self.loginItems = loginItems
         self.loginItemPreferences = loginItemPreferences
         self.browserAccess = browserAccess
+        self.sessionLifecycle = sessionLifecycle
         self.onboardingCompleted = onboardingCompleted
         self.domainTrackingEnabled = domainTrackingEnabled
         let initialLoginItemStatus = loginItems.status
@@ -292,7 +310,7 @@ public final class AppModel: ObservableObject {
         await lifecycle?.waitForRefreshes()
     }
 
-    public func shutdown() async {
+    public func shutdown(reason requestedReason: AppTerminationReason = .systemTermination) async {
         if let shutdownTask {
             await shutdownTask.value
             return
@@ -304,6 +322,7 @@ public final class AppModel: ObservableObject {
         let startupTask = startupTask
         let lifecycle = lifecycle
         let monitor = monitor
+        let sessionLifecycle = sessionLifecycle
         let task = Task {
             await startupTask?.value
             await monitor.setStateHandler(nil)
@@ -312,14 +331,33 @@ public final class AppModel: ObservableObject {
             if !flushed {
                 await MainActor.run { self.operationErrorMessage = "종료 전 활동 저장이 지연되어 백그라운드 재시도 대기 중입니다." }
             }
+            let reason = flushed ? requestedReason : .persistenceDelayed
+            self.apply(await sessionLifecycle.finish(reason: reason))
         }
         shutdownTask = task
         await task.value
     }
 
+    public func requestQuit() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.shutdown(reason: .userQuit)
+            NSApplication.shared.terminate(nil)
+        }
+    }
+
+    public func dismissTerminationWarning() async {
+        apply(await sessionLifecycle.acknowledgeWarning())
+    }
+
+    public func deleteSessionDiagnostics() async {
+        apply(await sessionLifecycle.deleteCompletedSessions())
+    }
+
     func start() {
         guard let lifecycle else { return }
-        startupTask = Task { [weak self, monitor, lifecycle] in
+        startupTask = Task { [weak self, monitor, lifecycle, sessionLifecycle] in
+            self?.apply(await sessionLifecycle.start())
             await monitor.setStateHandler { [lifecycle] state in
                 lifecycle.sendState(state)
             }
@@ -373,6 +411,18 @@ public final class AppModel: ObservableObject {
         appCategories = snapshot.appCategories
     }
 
+    private func apply(_ snapshot: AppSessionSnapshot) {
+        terminationWarning = snapshot.warning
+        sessionHistory = snapshot.records
+        if snapshot.persistenceRestricted {
+            sessionDiagnosticMessage = "종료 진단 기록을 사용할 수 없습니다."
+        } else if snapshot.logWriteFailed {
+            sessionDiagnosticMessage = "진단 로그 파일을 갱신하지 못했습니다."
+        } else {
+            sessionDiagnosticMessage = nil
+        }
+    }
+
     func apply(_ health: ActivityWriterHealth) {
         writerHealth = health
         if health.droppedCount > 0 {
@@ -417,12 +467,15 @@ public final class AppModel: ObservableObject {
             forName: NSApplication.willTerminateNotification,
             object: nil,
             queue: .main
-        ) { [monitor, lifecycle] _ in
+        ) { [monitor, lifecycle, sessionLifecycle] _ in
             let stopped = DispatchSemaphore(value: 0)
             Task.detached {
                 await monitor.setStateHandler(nil)
                 await lifecycle?.shutdown()
-                await monitor.stop()
+                let flushed = await monitor.stop(flushTimeout: .seconds(3))
+                _ = await sessionLifecycle.finish(
+                    reason: flushed ? .systemTermination : .persistenceDelayed
+                )
                 stopped.signal()
             }
             _ = stopped.wait(timeout: .now() + 5)
