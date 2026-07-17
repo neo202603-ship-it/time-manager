@@ -133,19 +133,55 @@ final class SQLiteActivityStoreTests: XCTestCase {
         XCTAssertTrue(saved[0].diagnosticAcknowledged)
     }
 
-    func testStartingSessionAppliesAgeAndCountRetentionOnlyToCompletedSessions() async throws {
+    func testStartingSessionPrunesOnlyCompletedSessionsOlderThanMaximumAge() async throws {
         let store = try SQLiteActivityStore(path: ":memory:")
         let seedPolicy = AppSessionRetentionPolicy(maxAge: .greatestFiniteMagnitude, maxCount: 1_000)
-        let retentionPolicy = AppSessionRetentionPolicy(maxAge: 30 * 86_400, maxCount: 100)
+        let ageOnlyPolicy = AppSessionRetentionPolicy(maxAge: 30 * 86_400, maxCount: 1_000)
         let day: TimeInterval = 86_400
+        let expiredID = UUID(uuidString: "00000000-0000-0000-0001-000000000001")!
+        let eligibleID = UUID(uuidString: "00000000-0000-0000-0001-000000000002")!
+        let staleOpenID = UUID(uuidString: "00000000-0000-0000-0001-000000000003")!
+        let currentID = UUID(uuidString: "00000000-0000-0000-0001-000000000004")!
+
+        _ = try await store.startSession(
+            id: expiredID, startedAt: Date(timeIntervalSince1970: 0),
+            appVersion: "1.0", buildVersion: "1", policy: seedPolicy
+        )
+        try await store.finishSession(
+            id: expiredID, endedAt: Date(timeIntervalSince1970: 1), reason: .systemTermination
+        )
+        _ = try await store.startSession(
+            id: eligibleID, startedAt: Date(timeIntervalSince1970: 2 * day),
+            appVersion: "1.0", buildVersion: "2", policy: seedPolicy
+        )
+        try await store.finishSession(
+            id: eligibleID, endedAt: Date(timeIntervalSince1970: 2 * day + 1),
+            reason: .systemTermination
+        )
+        _ = try await store.startSession(
+            id: staleOpenID, startedAt: Date(timeIntervalSince1970: 31 * day),
+            appVersion: "1.0", buildVersion: "3", policy: seedPolicy
+        )
+        _ = try await store.startSession(
+            id: currentID, startedAt: Date(timeIntervalSince1970: 31 * day + 1),
+            appVersion: "1.0", buildVersion: "4", policy: ageOnlyPolicy
+        )
+
+        let saved = try await store.sessions()
+        XCTAssertFalse(saved.contains { $0.id == expiredID })
+        XCTAssertEqual(Set(saved.map(\.id)), [eligibleID, staleOpenID, currentID])
+        XCTAssertEqual(saved.filter { $0.endedAt == nil }.map(\.id), [currentID])
+    }
+
+    func testStartingSessionCapsCompletedSessionsAtMaximumCountWithoutAgePruning() async throws {
+        let store = try SQLiteActivityStore(path: ":memory:")
+        let seedPolicy = AppSessionRetentionPolicy(maxAge: .greatestFiniteMagnitude, maxCount: 1_000)
+        let countOnlyPolicy = AppSessionRetentionPolicy(maxAge: .greatestFiniteMagnitude, maxCount: 100)
         var completedIDs: [UUID] = []
 
-        for index in 0...100 {
+        for index in 0..<100 {
             let id = UUID(uuidString: String(format: "00000000-0000-0000-0001-%012d", index))!
-            let timestamp = index == 0
-                ? 0
-                : day + TimeInterval(index - 1) * 30 * day / 99
-            let startedAt = Date(timeIntervalSince1970: timestamp)
+            let startedAt = Date(timeIntervalSince1970: TimeInterval(index))
             _ = try await store.startSession(
                 id: id, startedAt: startedAt,
                 appVersion: "1.0", buildVersion: "1", policy: seedPolicy
@@ -159,12 +195,12 @@ final class SQLiteActivityStoreTests: XCTestCase {
         let staleOpenID = UUID(uuidString: "00000000-0000-0000-0002-000000000001")!
         let currentID = UUID(uuidString: "00000000-0000-0000-0002-000000000002")!
         _ = try await store.startSession(
-            id: staleOpenID, startedAt: Date(timeIntervalSince1970: 31 * day + 10),
+            id: staleOpenID, startedAt: Date(timeIntervalSince1970: 100),
             appVersion: "1.0", buildVersion: "2", policy: seedPolicy
         )
         _ = try await store.startSession(
-            id: currentID, startedAt: Date(timeIntervalSince1970: 31 * day + 20),
-            appVersion: "1.0", buildVersion: "3", policy: retentionPolicy
+            id: currentID, startedAt: Date(timeIntervalSince1970: 101),
+            appVersion: "1.0", buildVersion: "3", policy: countOnlyPolicy
         )
 
         let saved = try await store.sessions()
