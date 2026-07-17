@@ -40,8 +40,8 @@ final class LoginItemManagerTests: XCTestCase {
     }
 
     func testBrowserRequestDoesNotBlockMainActorAndAwaitsBothExecutions() async throws {
-        let executor = BlockingAppleScriptExecutor()
-        let requester = AppleScriptBrowserAccessRequester(executor: executor)
+        let executor = BlockingPermissionExecutor()
+        let requester = AppleEventBrowserAccessRequester(executor: executor)
         let completion = CompletionFlag()
 
         let request = Task {
@@ -56,20 +56,36 @@ final class LoginItemManagerTests: XCTestCase {
         let finishedAfterFirstStart = await completion.value()
         XCTAssertFalse(finishedAfterFirstStart)
 
-        await executor.releaseNext(result: true)
+        await executor.releaseNext(status: .allowed)
         await executor.waitForCallCount(2)
         let finishedAfterSecondStart = await completion.value()
         XCTAssertFalse(finishedAfterSecondStart)
 
-        await executor.releaseNext(result: true)
+        await executor.releaseNext(status: .allowed)
         try await request.value
         let finished = await completion.value()
         let callCount = await executor.count()
-        let sources = await executor.recordedSources()
+        let bundleIdentifiers = await executor.recordedBundleIdentifiers()
         XCTAssertTrue(finished)
         XCTAssertEqual(callCount, 2)
-        XCTAssertTrue(sources[0].contains("com.apple.Safari"))
-        XCTAssertTrue(sources[1].contains("com.google.Chrome"))
+        XCTAssertEqual(bundleIdentifiers, ["com.apple.Safari", "com.google.Chrome"])
+    }
+
+    func testPermissionExecutorMapsAllowedDeniedAndUnavailableStatuses() async {
+        let checker = SequencePermissionChecker(statuses: [
+            noErr,
+            OSStatus(errAEEventNotPermitted),
+            OSStatus(procNotFound)
+        ])
+        let executor = SerialAutomationPermissionExecutor(checker: checker)
+
+        let allowed = await executor.determinePermission(for: "com.apple.Safari")
+        let denied = await executor.determinePermission(for: "com.apple.Safari")
+        let unavailable = await executor.determinePermission(for: "com.apple.Safari")
+
+        XCTAssertEqual(allowed, .allowed)
+        XCTAssertEqual(denied, .denied)
+        XCTAssertEqual(unavailable, .targetUnavailable)
     }
 }
 
@@ -84,15 +100,15 @@ private final class FakeMainAppService: MainAppServiceProviding {
     func unregister() throws { unregisterCount += 1 }
 }
 
-private actor BlockingAppleScriptExecutor: AppleScriptExecuting {
-    private var continuations: [CheckedContinuation<Bool, Never>] = []
+private actor BlockingPermissionExecutor: AutomationPermissionExecuting {
+    private var continuations: [CheckedContinuation<AutomationPermissionStatus, Never>] = []
     private var waiters: [(Int, CheckedContinuation<Void, Never>)] = []
     private(set) var callCount = 0
-    private var sources: [String] = []
+    private var bundleIdentifiers: [String] = []
 
-    func executeAndDiscard(_ source: String) async -> Bool {
+    func determinePermission(for bundleIdentifier: String) async -> AutomationPermissionStatus {
         callCount += 1
-        sources.append(source)
+        bundleIdentifiers.append(bundleIdentifier)
         resumeSatisfiedWaiters()
         return await withCheckedContinuation { continuations.append($0) }
     }
@@ -102,17 +118,28 @@ private actor BlockingAppleScriptExecutor: AppleScriptExecuting {
         await withCheckedContinuation { waiters.append((expected, $0)) }
     }
 
-    func releaseNext(result: Bool) {
-        continuations.removeFirst().resume(returning: result)
+    func releaseNext(status: AutomationPermissionStatus) {
+        continuations.removeFirst().resume(returning: status)
     }
 
     func count() -> Int { callCount }
-    func recordedSources() -> [String] { sources }
+    func recordedBundleIdentifiers() -> [String] { bundleIdentifiers }
 
     private func resumeSatisfiedWaiters() {
         let satisfied = waiters.filter { callCount >= $0.0 }
         waiters.removeAll { callCount >= $0.0 }
         for waiter in satisfied { waiter.1.resume() }
+    }
+}
+
+private final class SequencePermissionChecker: AutomationPermissionChecking, @unchecked Sendable {
+    private let lock = NSLock()
+    private var statuses: [OSStatus]
+
+    init(statuses: [OSStatus]) { self.statuses = statuses }
+
+    func determinePermission(bundleIdentifier: String) -> OSStatus {
+        lock.withLock { statuses.removeFirst() }
     }
 }
 

@@ -1,4 +1,5 @@
 import Foundation
+import Carbon
 import ServiceManagement
 
 public enum LoginItemStatus: Equatable, Sendable {
@@ -91,47 +92,86 @@ public protocol BrowserAccessRequesting: Sendable {
     func requestAccess() async throws
 }
 
-protocol AppleScriptExecuting: Sendable {
-    func executeAndDiscard(_ source: String) async -> Bool
+enum AutomationPermissionStatus: Equatable, Sendable {
+    case allowed
+    case denied
+    case targetUnavailable
+    case failed
 }
 
-final class SerialAppleScriptExecutor: AppleScriptExecuting, @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.neo.timemanager.apple-script")
+protocol AutomationPermissionChecking: Sendable {
+    func determinePermission(bundleIdentifier: String) -> OSStatus
+}
 
-    func executeAndDiscard(_ source: String) async -> Bool {
+struct AppleEventAutomationPermissionChecker: AutomationPermissionChecking {
+    func determinePermission(bundleIdentifier: String) -> OSStatus {
+        let target = NSAppleEventDescriptor(bundleIdentifier: bundleIdentifier)
+        guard let addressDescriptor = target.aeDesc else { return OSStatus(paramErr) }
+        return AEDeterminePermissionToAutomateTarget(
+            addressDescriptor,
+            AEEventClass(kAECoreSuite),
+            AEEventID(kAEGetData),
+            true
+        )
+    }
+}
+
+protocol AutomationPermissionExecuting: Sendable {
+    func determinePermission(for bundleIdentifier: String) async -> AutomationPermissionStatus
+}
+
+final class SerialAutomationPermissionExecutor: AutomationPermissionExecuting, @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.neo.timemanager.automation-permission")
+    private let checker: any AutomationPermissionChecking
+
+    convenience init() {
+        self.init(checker: AppleEventAutomationPermissionChecker())
+    }
+
+    init(checker: any AutomationPermissionChecking) {
+        self.checker = checker
+    }
+
+    func determinePermission(for bundleIdentifier: String) async -> AutomationPermissionStatus {
         await withCheckedContinuation { continuation in
-            queue.async {
-                let succeeded = autoreleasepool {
-                    guard let script = NSAppleScript(source: source) else { return false }
-                    var errorInfo: NSDictionary?
-                    _ = script.executeAndReturnError(&errorInfo)
-                    return errorInfo == nil
-                }
-                continuation.resume(returning: succeeded)
+            queue.async { [checker] in
+                let status = checker.determinePermission(bundleIdentifier: bundleIdentifier)
+                continuation.resume(returning: Self.map(status))
             }
+        }
+    }
+
+    private static func map(_ status: OSStatus) -> AutomationPermissionStatus {
+        switch status {
+        case noErr: .allowed
+        case OSStatus(errAEEventNotPermitted): .denied
+        case OSStatus(procNotFound): .targetUnavailable
+        default: .failed
         }
     }
 }
 
-public final class AppleScriptBrowserAccessRequester: BrowserAccessRequesting, Sendable {
-    private let executor: any AppleScriptExecuting
+public final class AppleEventBrowserAccessRequester: BrowserAccessRequesting, Sendable {
+    private let executor: any AutomationPermissionExecuting
 
     public convenience init() {
-        self.init(executor: SerialAppleScriptExecutor())
+        self.init(executor: SerialAutomationPermissionExecutor())
     }
 
-    init(executor: any AppleScriptExecuting) {
+    init(executor: any AutomationPermissionExecuting) {
         self.executor = executor
     }
 
     public func requestAccess() async throws {
-        let sources = [
-            "tell application id \"com.apple.Safari\" to get URL of current tab of front window",
-            "tell application id \"com.google.Chrome\" to get URL of active tab of front window"
+        let bundleIdentifiers = [
+            "com.apple.Safari",
+            "com.google.Chrome"
         ]
         var didFail = false
-        for source in sources {
-            if !(await executor.executeAndDiscard(source)) { didFail = true }
+        for bundleIdentifier in bundleIdentifiers {
+            if await executor.determinePermission(for: bundleIdentifier) != .allowed {
+                didFail = true
+            }
         }
         if didFail { throw BrowserAccessRequestError.executionFailed }
     }

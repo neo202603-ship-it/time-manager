@@ -94,7 +94,7 @@ public final class AppModel: ObservableObject {
         deleteAllActivity: @escaping @Sendable () async throws -> Void = {},
         loginItems: any LoginItemManaging = LoginItemManager(),
         loginItemPreferences: any LoginItemPreferenceStoring = UserDefaultsLoginItemPreferenceStore(),
-        browserAccess: any BrowserAccessRequesting = AppleScriptBrowserAccessRequester(),
+        browserAccess: any BrowserAccessRequesting = AppleEventBrowserAccessRequester(),
         installsLifecycleObservers: Bool
     ) {
         self.monitor = monitor

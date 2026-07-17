@@ -80,3 +80,34 @@
 - AppleScript 명령은 Safari/Chrome 순서로 직렬 실행되어 권한 귀속이 각 bundle ID에 유지된다.
 - 비동기 실행기는 URL 문자열이나 `NSDictionary` 내용을 외부로 반환하지 않으며 로그 호출도 없다.
 - 실제 자동화 승인이나 로그인 항목 변경은 테스트에서 수행하지 않았다.
+
+## 리뷰 수정: 공식 Apple Event 권한 API
+
+### RED
+
+- 주입형 permission checker와 executor를 요구하도록 브라우저 테스트를 먼저 변경했다.
+- `AutomationPermissionChecking`, `AutomationPermissionExecuting`, `AutomationPermissionStatus`, `AppleEventBrowserAccessRequester`가 없어 focused 빌드가 컴파일 실패하는 것을 확인했다.
+- `noErr`, `errAEEventNotPermitted`, `procNotFound`의 `OSStatus` 타입 경계도 테스트 컴파일에서 확인했다.
+
+### GREEN
+
+- 권한 재시도 구현에서 `NSAppleScript` 생성과 실행을 완전히 제거했다.
+- `NSAppleEventDescriptor(bundleIdentifier:)` 대상과 `AEDeterminePermissionToAutomateTarget`의 `kAECoreSuite`/`kAEGetData`, `askUserIfNeeded: true`만 사용한다. URL Apple Event를 생성하거나 전송하지 않는다.
+- 공식 API 호출은 `SerialAutomationPermissionExecutor`의 전용 직렬 DispatchQueue에서 실행해 MainActor를 차단하지 않는다.
+- checker가 반환한 상태는 `.allowed`, `.denied`, `.targetUnavailable`, `.failed`로 즉시 축약하며 원시 응답 데이터는 없다.
+- 주입형 checker 테스트에서 `noErr`, `errAEEventNotPermitted`, `procNotFound` 매핑을 검증했다.
+- 차단형 executor 테스트는 Safari 후 Chrome 직렬 순서, MainActor 응답성, 두 대상 완료 전 요청 미완료를 계속 검증한다.
+
+### 최종 검증
+
+- focused: LoginItem/AppModel 관련 8개 테스트, 실패 0.
+- full XCTest: 76개 테스트, 실패 0.
+- release build, bundle smoke, run-app shell regression, `bash -n`, codesign, `git diff --check` 모두 통과.
+- `LoginItemManager.swift`에서 `NSAppleScript`, current/active tab, URL 요청 문자열 부재 검사가 통과했다.
+
+### 리뷰 후 자체 검토
+
+- TCC 요청 주체는 별도 프로세스가 아니라 현재 앱이며, dedicated queue는 동일 프로세스 내 실행 컨텍스트만 분리한다.
+- 대상 descriptor에는 Safari/Chrome bundle ID만 전달한다.
+- 권한 preflight는 실제 탭 URL, descriptor 결과, 브라우저 제목을 읽거나 저장하거나 로그로 남기지 않는다.
+- 기존 `SystemProviders.swift`의 실제 도메인 추적 구현과 권한 재시도 구현은 분리되어 있으며, 이번 수정은 권한 재시도 경로에서만 `NSAppleScript`를 제거했다.
