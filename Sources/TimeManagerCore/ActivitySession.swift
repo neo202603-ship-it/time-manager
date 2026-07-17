@@ -40,6 +40,7 @@ public struct ActivitySessionMachine: Sendable {
 
     private let idleThreshold: TimeInterval
     private var openInterval: OpenInterval?
+    private var lastEmittedEnd: Date?
 
     public init(idleThreshold: TimeInterval) {
         self.idleThreshold = idleThreshold
@@ -82,12 +83,25 @@ public struct ActivitySessionMachine: Sendable {
             }
 
             let closed = close(atWallTime: wallTime)
-            open(identity: current.identity, at: monotonicTime, wallTime: wallTime)
+            openExactly(identity: current.identity, at: monotonicTime, wallTime: wallTime)
             return closed.map { [$0] } ?? []
         }
     }
 
     private mutating func open(
+        identity: ActivityIdentity,
+        at monotonicTime: TimeInterval,
+        wallTime: Date
+    ) {
+        let normalizedWallStart = lastEmittedEnd.map { max(wallTime, $0) } ?? wallTime
+        openExactly(
+            identity: identity,
+            at: monotonicTime,
+            wallTime: normalizedWallStart
+        )
+    }
+
+    private mutating func openExactly(
         identity: ActivityIdentity,
         at monotonicTime: TimeInterval,
         wallTime: Date
@@ -107,7 +121,13 @@ public struct ActivitySessionMachine: Sendable {
         openInterval = nil
         let elapsed = max(0, monotonicTime - current.monotonicStart)
         let end = current.wallStart.addingTimeInterval(elapsed)
-        return ActivityInterval(identity: current.identity, start: current.wallStart, end: end)
+        let interval = ActivityInterval(
+            identity: current.identity,
+            start: current.wallStart,
+            end: end
+        )
+        lastEmittedEnd = interval.end
+        return interval
     }
 
     private mutating func close(atWallTime wallTime: Date) -> ActivityInterval? {
@@ -116,11 +136,13 @@ public struct ActivitySessionMachine: Sendable {
         }
 
         openInterval = nil
-        return ActivityInterval(
+        let interval = ActivityInterval(
             identity: current.identity,
             start: current.wallStart,
             end: wallTime
         )
+        lastEmittedEnd = interval.end
+        return interval
     }
 
     private mutating func closeForIdle(
@@ -137,8 +159,12 @@ public struct ActivitySessionMachine: Sendable {
             monotonicTime - current.monotonicStart - lastInputAgo
         )
         let end = current.wallStart.addingTimeInterval(retainedDuration)
-        return [
-            ActivityInterval(identity: current.identity, start: current.wallStart, end: end)
-        ]
+        let interval = ActivityInterval(
+            identity: current.identity,
+            start: current.wallStart,
+            end: end
+        )
+        lastEmittedEnd = interval.end
+        return [interval]
     }
 }

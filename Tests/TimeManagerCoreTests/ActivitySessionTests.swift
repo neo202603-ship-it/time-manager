@@ -90,6 +90,36 @@ final class ActivitySessionTests: XCTestCase {
         XCTAssertEqual(closed[0].duration, 100, accuracy: 0.001)
     }
 
+    func testIdleResumeAfterBackwardWallClockDoesNotOverlapPriorInterval() {
+        var machine = ActivitySessionMachine(idleThreshold: 300)
+        _ = machine.handle(
+            .observed(codex, lastInputAgo: 0),
+            at: 100,
+            wallTime: .init(timeIntervalSince1970: 2_700)
+        )
+        let idle = machine.handle(
+            .observed(codex, lastInputAgo: 300),
+            at: 500,
+            wallTime: .init(timeIntervalSince1970: 2_000)
+        )
+
+        _ = machine.handle(
+            .observed(codex, lastInputAgo: 0),
+            at: 501,
+            wallTime: .init(timeIntervalSince1970: 2_100)
+        )
+        let resumed = machine.handle(
+            .terminate,
+            at: 511,
+            wallTime: .init(timeIntervalSince1970: 2_110)
+        )
+
+        XCTAssertEqual(idle.count, 1)
+        XCTAssertEqual(resumed.count, 1)
+        XCTAssertGreaterThanOrEqual(resumed[0].start, idle[0].end)
+        XCTAssertEqual(resumed[0].duration, 10, accuracy: 0.001)
+    }
+
     func testRepeatedObservationOfSameIdentityDoesNotSplitInterval() {
         var machine = ActivitySessionMachine(idleThreshold: 300)
         _ = machine.handle(
@@ -187,6 +217,38 @@ final class ActivitySessionTests: XCTestCase {
                 ).isEmpty
             )
         }
+    }
+
+    func testPauseResumeAfterBackwardWallClockDoesNotOverlapPriorInterval() {
+        var machine = ActivitySessionMachine(idleThreshold: 300)
+        _ = machine.handle(
+            .observed(codex, lastInputAgo: 0),
+            at: 100,
+            wallTime: .init(timeIntervalSince1970: 4_500)
+        )
+        let paused = machine.handle(
+            .pause,
+            at: 110,
+            wallTime: .init(timeIntervalSince1970: 3_500)
+        )
+
+        _ = machine.handle(
+            .observed(codex, lastInputAgo: 0),
+            at: 120,
+            wallTime: .init(timeIntervalSince1970: 3_600)
+        )
+        let resumed = machine.handle(
+            .terminate,
+            at: 130,
+            wallTime: .init(timeIntervalSince1970: 3_610)
+        )
+
+        XCTAssertEqual(paused.count, 1)
+        XCTAssertEqual(resumed.count, 1)
+        XCTAssertEqual(paused[0].end, .init(timeIntervalSince1970: 4_510))
+        XCTAssertEqual(resumed[0].start, paused[0].end)
+        XCTAssertGreaterThanOrEqual(resumed[0].start, paused[0].end)
+        XCTAssertEqual(resumed[0].duration, 10, accuracy: 0.001)
     }
 
     func testDayBoundaryClosesAndImmediatelyReopensSameIdentityWithoutOverlap() {
