@@ -70,7 +70,7 @@ final class ActivitySessionTests: XCTestCase {
         XCTAssertEqual(resumed[0].start, .init(timeIntervalSince1970: 2_306))
     }
 
-    func testIdleDurationUsesMonotonicTimeAcrossForwardWallClockJump() {
+    func testIdleIntervalIsDiscardedAcrossForwardWallClockJump() {
         var machine = ActivitySessionMachine(idleThreshold: 300)
         _ = machine.handle(
             .observed(codex, lastInputAgo: 0),
@@ -84,10 +84,7 @@ final class ActivitySessionTests: XCTestCase {
             wallTime: .init(timeIntervalSince1970: 20_000)
         )
 
-        XCTAssertEqual(closed.count, 1)
-        XCTAssertEqual(closed[0].start, .init(timeIntervalSince1970: 2_500))
-        XCTAssertEqual(closed[0].end, .init(timeIntervalSince1970: 2_600))
-        XCTAssertEqual(closed[0].duration, 100, accuracy: 0.001)
+        XCTAssertTrue(closed.isEmpty)
     }
 
     func testIdleResumeAfterBackwardWallClockDoesNotOverlapPriorInterval() {
@@ -114,9 +111,9 @@ final class ActivitySessionTests: XCTestCase {
             wallTime: .init(timeIntervalSince1970: 2_110)
         )
 
-        XCTAssertEqual(idle.count, 1)
+        XCTAssertTrue(idle.isEmpty)
         XCTAssertEqual(resumed.count, 1)
-        XCTAssertGreaterThanOrEqual(resumed[0].start, idle[0].end)
+        XCTAssertEqual(resumed[0].start, Date(timeIntervalSince1970: 2_100))
         XCTAssertEqual(resumed[0].duration, 10, accuracy: 0.001)
     }
 
@@ -146,7 +143,7 @@ final class ActivitySessionTests: XCTestCase {
         XCTAssertEqual(closed[0].end, .init(timeIntervalSince1970: 3_020))
     }
 
-    func testIdentityChangeMeasuresDurationWithMonotonicTime() {
+    func testIdentityChangeDiscardsIntervalWhenWallAndMonotonicClocksDiverge() {
         var machine = ActivitySessionMachine(idleThreshold: 300)
         _ = machine.handle(
             .observed(codex, lastInputAgo: 0),
@@ -160,9 +157,7 @@ final class ActivitySessionTests: XCTestCase {
             wallTime: .init(timeIntervalSince1970: 7_000)
         )
 
-        XCTAssertEqual(closed.count, 1)
-        XCTAssertEqual(closed[0].end, .init(timeIntervalSince1970: 3_510))
-        XCTAssertEqual(closed[0].duration, 10, accuracy: 0.001)
+        XCTAssertTrue(closed.isEmpty)
     }
 
     func testBackwardWallClockIdentityChangeDoesNotOverlapSuccessor() {
@@ -184,11 +179,9 @@ final class ActivitySessionTests: XCTestCase {
             wallTime: .init(timeIntervalSince1970: 3_010)
         )
 
-        XCTAssertEqual(predecessor.count, 1)
+        XCTAssertTrue(predecessor.isEmpty)
         XCTAssertEqual(successor.count, 1)
-        XCTAssertEqual(predecessor[0].end, .init(timeIntervalSince1970: 3_810))
-        XCTAssertEqual(successor[0].start, predecessor[0].end)
-        XCTAssertLessThanOrEqual(predecessor[0].end, successor[0].start)
+        XCTAssertEqual(successor[0].start, Date(timeIntervalSince1970: 3_000))
         XCTAssertEqual(successor[0].duration, 10, accuracy: 0.001)
     }
 
@@ -243,11 +236,9 @@ final class ActivitySessionTests: XCTestCase {
             wallTime: .init(timeIntervalSince1970: 3_610)
         )
 
-        XCTAssertEqual(paused.count, 1)
+        XCTAssertTrue(paused.isEmpty)
         XCTAssertEqual(resumed.count, 1)
-        XCTAssertEqual(paused[0].end, .init(timeIntervalSince1970: 4_510))
-        XCTAssertEqual(resumed[0].start, paused[0].end)
-        XCTAssertGreaterThanOrEqual(resumed[0].start, paused[0].end)
+        XCTAssertEqual(resumed[0].start, Date(timeIntervalSince1970: 3_600))
         XCTAssertEqual(resumed[0].duration, 10, accuracy: 0.001)
     }
 
@@ -274,5 +265,42 @@ final class ActivitySessionTests: XCTestCase {
         XCTAssertEqual(successor[0].identity, codex)
         XCTAssertEqual(successor[0].start, boundary)
         XCTAssertEqual(first[0].end, successor[0].start)
+    }
+
+    func testForwardClockDriftDiscardsIntervalAndReanchorsAtCurrentWallTime() {
+        var machine = ActivitySessionMachine(idleThreshold: 300, wallClockTolerance: 5)
+        _ = machine.handle(.observed(codex, lastInputAgo: 0), at: 0, wallTime: Date(timeIntervalSince1970: 1_000))
+        let discarded = machine.handle(.observed(youtube, lastInputAgo: 0), at: 10, wallTime: Date(timeIntervalSince1970: 5_000))
+        XCTAssertTrue(discarded.isEmpty)
+        let successor = machine.handle(.terminate, at: 20, wallTime: Date(timeIntervalSince1970: 5_010))
+        XCTAssertEqual(successor.first?.start, Date(timeIntervalSince1970: 5_000))
+        XCTAssertEqual(successor.first?.end, Date(timeIntervalSince1970: 5_010))
+    }
+
+    func testBackwardClockDriftDiscardsIntervalWithoutCreatingFutureRecord() {
+        var machine = ActivitySessionMachine(idleThreshold: 300, wallClockTolerance: 5)
+        _ = machine.handle(.observed(codex, lastInputAgo: 0), at: 0, wallTime: Date(timeIntervalSince1970: 5_000))
+        let discarded = machine.handle(.observed(youtube, lastInputAgo: 0), at: 10, wallTime: Date(timeIntervalSince1970: 1_000))
+        XCTAssertTrue(discarded.isEmpty)
+        let successor = machine.handle(.terminate, at: 20, wallTime: Date(timeIntervalSince1970: 1_010))
+        XCTAssertEqual(successor.first?.start, Date(timeIntervalSince1970: 1_000))
+        XCTAssertLessThanOrEqual(successor.first!.end, Date(timeIntervalSince1970: 1_010))
+    }
+
+    func testBackwardReanchorNeverOverlapsPreviouslyEmittedInterval() {
+        var machine = ActivitySessionMachine(idleThreshold: 300, wallClockTolerance: 5)
+        _ = machine.handle(.observed(codex, lastInputAgo: 0), at: 0, wallTime: Date(timeIntervalSince1970: 1_000))
+        let persisted = machine.handle(.observed(youtube, lastInputAgo: 0), at: 10, wallTime: Date(timeIntervalSince1970: 1_010))
+        XCTAssertEqual(persisted.first?.end, Date(timeIntervalSince1970: 1_010))
+        XCTAssertTrue(machine.handle(.observed(codex, lastInputAgo: 0), at: 20, wallTime: Date(timeIntervalSince1970: 500)).isEmpty)
+        XCTAssertTrue(machine.handle(.terminate, at: 30, wallTime: Date(timeIntervalSince1970: 510)).isEmpty)
+    }
+
+    func testOpenIntervalSnapshotAdvancesWithoutClosingOrDoubleCounting() {
+        var machine = ActivitySessionMachine(idleThreshold: 300)
+        _ = machine.handle(.observed(codex, lastInputAgo: 0), at: 0, wallTime: Date(timeIntervalSince1970: 1_000))
+        XCTAssertEqual(machine.snapshot(at: 5, wallTime: Date(timeIntervalSince1970: 1_005))?.duration, 5)
+        XCTAssertEqual(machine.snapshot(at: 10, wallTime: Date(timeIntervalSince1970: 1_010))?.duration, 10)
+        XCTAssertEqual(machine.handle(.pause, at: 10, wallTime: Date(timeIntervalSince1970: 1_010)).first?.duration, 10)
     }
 }

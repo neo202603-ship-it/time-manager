@@ -5,6 +5,30 @@ import TimeManagerCore
 
 @MainActor
 final class AppModelTests: XCTestCase {
+    func testFirstRunDoesNotStartTrackingUntilPrivacyChoiceCompletesOnboarding() async {
+        UserDefaults.standard.removeObject(forKey: "privacyOnboardingCompleted")
+        defer { UserDefaults.standard.removeObject(forKey: "privacyOnboardingCompleted") }
+        let browser = FakeBrowserAccessRequester()
+        let model = AppModel(
+            monitor: makeMonitor(writer: AppMemoryWriter()),
+            calendar: utcCalendar,
+            loadStatistics: { _ in nil },
+            browserAccess: browser,
+            onboardingCompleted: false,
+            installsLifecycleObservers: false
+        )
+        XCTAssertFalse(model.onboardingCompleted)
+        XCTAssertFalse(model.isTracking)
+
+        await model.completeOnboarding(enableLoginItem: false, requestBrowserPermission: false)
+        await model.waitForStartup()
+
+        XCTAssertTrue(model.onboardingCompleted)
+        XCTAssertTrue(model.isTracking)
+        let requestCount = await browser.requestCount
+        XCTAssertEqual(requestCount, 0)
+        await model.shutdown()
+    }
     func testFirstRunSuggestsLoginItemUntilUserDeclinesOnce() async {
         let loginItems = FakeLoginItemManager(status: .notRegistered)
         let preferences = MemoryLoginItemPreferenceStore()
@@ -105,6 +129,45 @@ final class AppModelTests: XCTestCase {
 
         XCTAssertEqual(model.today, expectedToday)
         XCTAssertEqual(model.week, expectedWeek)
+        await model.shutdown()
+    }
+
+    func testVisibleStatisticsAdvanceForOpenIntervalWithoutPersistenceOrDoubleCount() async throws {
+        let path = "/tmp/time-manager-open-\(UUID().uuidString).sqlite3"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let store = try SQLiteActivityStore(path: path)
+        let writer = RetryingActivityWriter(store: store)
+        let clock = AppFakeClock()
+        let monitor = makeMonitor(writer: writer, clock: clock)
+        let classifier = try ClassificationEngine(defaultRulesData: Data("""
+        [{"scope":"app","value":"com.openai.codex","category":"productive","source":"bundled"}]
+        """.utf8))
+        let statistics = StatisticsService(calendar: utcCalendar, classifier: classifier)
+        let model = AppModel(
+            monitor: monitor,
+            calendar: utcCalendar,
+            loadStatistics: { now in
+                let start = Date(timeIntervalSince1970: 0)
+                var intervals = (try? await store.intervals(from: start, to: now.addingTimeInterval(1))) ?? []
+                if let open = await monitor.currentIntervalSnapshot() { intervals.append(open) }
+                let today = statistics.today(now: now, intervals: intervals, rules: [])
+                return AppStatisticsSnapshot(today: today, week: [today])
+            },
+            installsLifecycleObservers: false
+        )
+        await monitor.tick()
+        clock.advance(by: 5)
+        await model.refreshStatistics(now: clock.now().wall)
+        XCTAssertEqual(model.today.productiveSeconds, 5, accuracy: 0.001)
+        let persistedBeforePause = try await store.intervals(from: .distantPast, to: .distantFuture)
+        XCTAssertTrue(persistedBeforePause.isEmpty)
+
+        clock.advance(by: 5)
+        await model.refreshStatistics(now: clock.now().wall)
+        XCTAssertEqual(model.today.productiveSeconds, 10, accuracy: 0.001)
+        await monitor.pause()
+        await model.refreshStatistics(now: clock.now().wall)
+        XCTAssertEqual(model.today.productiveSeconds, 10, accuracy: 0.001)
         await model.shutdown()
     }
 
@@ -219,6 +282,34 @@ final class AppModelTests: XCTestCase {
         let pendingCount = await writer.pendingCount
         XCTAssertEqual(persistedCount, 0)
         XCTAssertEqual(pendingCount, 0)
+    }
+
+    func testDeleteAbortsVisiblyWhenPendingActivityCannotQuiesce() async {
+        let recorder = AppMutationRecorder()
+        let model = AppModel(
+            monitor: makeMonitor(writer: AppPermanentlyFailingFlushWriter()),
+            calendar: utcCalendar,
+            loadStatistics: { _ in nil },
+            deleteAllActivity: { await recorder.recordActivityDeletion() },
+            installsLifecycleObservers: false
+        )
+        let deleted = await model.deleteAllActivity()
+        XCTAssertFalse(deleted)
+        let deletionCount = await recorder.activityDeletionCount
+        XCTAssertEqual(deletionCount, 0)
+        XCTAssertEqual(model.operationErrorMessage, "대기 중인 활동을 안전하게 저장하지 못해 삭제를 중단했습니다. 잠시 후 다시 시도해 주세요.")
+        await model.shutdown()
+    }
+
+    func testShutdownBudgetSurfacesLocalizedPersistenceFailure() async {
+        let model = AppModel(
+            monitor: makeMonitor(writer: AppPermanentlyFailingFlushWriter()),
+            calendar: utcCalendar,
+            loadStatistics: { _ in nil },
+            installsLifecycleObservers: false
+        )
+        await model.shutdown()
+        XCTAssertEqual(model.operationErrorMessage, "종료 전 활동 저장이 지연되어 백그라운드 재시도 대기 중입니다.")
     }
 
     func testRuleRowModelSynchronizesCandidateAndRollsBackRejectedSave() async {
@@ -381,6 +472,12 @@ private struct AppFakeBrowser: BrowserDomainProviding {
 private actor AppMemoryWriter: ActivityIntervalWriting {
     func enqueue(_ interval: ActivityInterval) {}
     func flush() {}
+}
+
+private actor AppPermanentlyFailingFlushWriter: ActivityIntervalWriting {
+    func enqueue(_ interval: ActivityInterval) {}
+    func flush() async {}
+    func flush(timeout: Duration) async -> Bool { false }
 }
 
 private actor DeletionIntegrationWriter: ActivityIntervalWriting {

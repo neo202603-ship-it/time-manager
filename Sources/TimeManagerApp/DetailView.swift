@@ -164,6 +164,12 @@ private struct WeekDetailView: View {
                             .frame(height: 260)
                             Text(summary.date, format: .dateTime.weekday(.abbreviated))
                                 .font(.caption)
+                            Text("합계 \(ActivityFormatting.duration(summary.productiveSeconds + summary.unproductiveSeconds + summary.neutralSeconds))")
+                                .font(.caption2).foregroundStyle(.secondary)
+                            if let top = summary.activityTotals.first {
+                                Text(top.identity.domain ?? top.identity.appName)
+                                    .font(.caption2).lineLimit(1)
+                            }
                         }
                         .frame(maxWidth: .infinity)
                         .accessibilityElement(children: .ignore)
@@ -176,6 +182,7 @@ private struct WeekDetailView: View {
                 HStack {
                     Label("생산적", systemImage: ActivityPresentation.categorySymbol(.productive)).foregroundStyle(categoryColor(.productive))
                     Label("비생산적", systemImage: ActivityPresentation.categorySymbol(.unproductive)).foregroundStyle(categoryColor(.unproductive))
+                    Label("중립", systemImage: ActivityPresentation.categorySymbol(.neutral)).foregroundStyle(categoryColor(.neutral))
                 }
                 .font(.caption)
             }
@@ -200,7 +207,7 @@ private struct RulesDetailView: View {
     private var candidates: [RuleCandidate] {
         RulePresentation.candidates(
             rules: model.rules,
-            activities: model.today.activityTotals,
+            activities: model.week.flatMap(\.activityTotals),
             appCategories: model.appCategories
         )
             .filter { searchText.isEmpty || $0.displayName.localizedCaseInsensitiveContains(searchText) || $0.value.localizedCaseInsensitiveContains(searchText) }

@@ -38,4 +38,9 @@ final class DomainSanitizerTests: XCTestCase {
         XCTAssertNil(DomainSanitizer.domain(from: "file:///Users/neo/private.txt"))
         XCTAssertNil(DomainSanitizer.domain(from: "not a url"))
     }
+
+    func testUnknownMultiLabelPublicSuffixRetainsFullNormalizedHost() {
+        XCTAssertEqual(DomainSanitizer.domain(from: "https://shop.one.com.br/private"), "shop.one.com.br")
+        XCTAssertEqual(DomainSanitizer.domain(from: "https://shop.two.com.br/private"), "shop.two.com.br")
+    }
 }

@@ -51,8 +51,19 @@ public actor RetryingActivityWriter: ActivityIntervalWriting {
     private var queue: [ActivityInterval] = []
     private var worker: Task<Void, Never>?
     private var flushWaiters: [UUID: FlushWaiter] = [:]
+    private var healthHandler: (@Sendable (ActivityWriterHealth) -> Void)?
+    private var retryCount = 0
 
     public private(set) var droppedIntervalCount = 0
+
+    public func setHealthHandler(_ handler: (@Sendable (ActivityWriterHealth) -> Void)?) {
+        healthHandler = handler
+        publishHealth()
+    }
+
+    public var health: ActivityWriterHealth {
+        ActivityWriterHealth(pendingCount: queue.count, retryCount: retryCount, droppedCount: droppedIntervalCount)
+    }
 
     public init(
         store: any ActivityStoring,
@@ -69,6 +80,7 @@ public actor RetryingActivityWriter: ActivityIntervalWriting {
     public func enqueue(_ interval: ActivityInterval) {
         queue.append(interval)
         trimQueueToCapacity()
+        publishHealth()
 
         guard worker == nil else { return }
         worker = Task { await processQueue() }
@@ -101,9 +113,12 @@ public actor RetryingActivityWriter: ActivityIntervalWriting {
             let interval = queue.removeFirst()
             do {
                 try await store.insert(interval)
+                publishHealth()
             } catch {
+                retryCount += 1
                 queue.insert(interval, at: 0)
                 trimQueueToCapacity()
+                publishHealth()
                 await sleep(.seconds(5))
             }
         }
@@ -117,6 +132,7 @@ public actor RetryingActivityWriter: ActivityIntervalWriting {
         if queue.count > capacity {
             queue.removeFirst(queue.count - capacity)
             droppedIntervalCount += 1
+            publishHealth()
         }
     }
 
@@ -124,4 +140,15 @@ public actor RetryingActivityWriter: ActivityIntervalWriting {
         flushWaiters.removeValue(forKey: id)
     }
 
+    private func publishHealth() { healthHandler?(health) }
+
+}
+
+public struct ActivityWriterHealth: Equatable, Sendable {
+    public let pendingCount: Int
+    public let retryCount: Int
+    public let droppedCount: Int
+    public init(pendingCount: Int, retryCount: Int, droppedCount: Int) {
+        self.pendingCount = pendingCount; self.retryCount = retryCount; self.droppedCount = droppedCount
+    }
 }

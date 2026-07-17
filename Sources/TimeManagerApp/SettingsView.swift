@@ -22,13 +22,16 @@ struct SettingsView: View {
                 LabeledContent("활동 추적") {
                     Label(model.isTracking ? "추적 중" : "일시정지", systemImage: model.isTracking ? "record.circle.fill" : "pause.circle.fill")
                 }
-                if model.browserPermissionLimited {
+                if model.browserPermissionState == .limited {
                     Label("브라우저 주소 접근 권한이 제한되어 도메인 대신 앱 단위로 기록합니다.", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                         .accessibilityLabel("브라우저 권한 제한. 도메인 대신 앱 단위로 기록합니다.")
-                } else {
+                } else if model.browserPermissionState == .allowed {
                     Label("브라우저 도메인 추적 사용 가능", systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green)
+                } else {
+                    Label("브라우저 권한 상태를 아직 확인하지 않았습니다.", systemImage: "questionmark.circle")
+                        .foregroundStyle(.secondary)
                 }
                 HStack {
                     Button("브라우저 권한 다시 확인") {

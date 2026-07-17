@@ -15,6 +15,19 @@ public protocol BrowserDomainProviding: Sendable {
 public protocol ActivityIntervalWriting: Sendable {
     func enqueue(_ interval: ActivityInterval) async
     func flush() async
+    func flush(timeout: Duration) async -> Bool
+}
+
+public extension ActivityIntervalWriting {
+    func flush(timeout: Duration) async -> Bool {
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await self.flush(); return true }
+            group.addTask { try? await Task<Never, Never>.sleep(for: timeout); return false }
+            let result = await group.next() ?? false
+            group.cancelAll()
+            return result
+        }
+    }
 }
 
 public struct ActivityMonitorInstant: Equatable, Sendable {
@@ -94,6 +107,12 @@ public enum DomainSanitizer {
         let lastTwo = labels.suffix(2).joined(separator: ".")
         if knownTwoLabelSuffixes.contains(lastTwo), labels.count >= 3 {
             return labels.suffix(3).joined(separator: ".")
+        }
+        // Without a maintained public-suffix match, collapsing an unfamiliar country-code
+        // suffix can merge unrelated sites (for example two independent `com.br` hosts).
+        // Retaining the normalized host is the privacy-safe, identity-preserving fallback.
+        if labels.last?.count == 2, labels.count >= 3 {
+            return labels.joined(separator: ".")
         }
         return lastTwo
     }

@@ -12,9 +12,12 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var rules: [Rule] = []
     @Published public private(set) var appCategories: [String: ActivityCategory] = [:]
     @Published public private(set) var browserPermissionLimited = false
+    @Published public private(set) var browserPermissionState: BrowserPermissionState = .unknown
     @Published public private(set) var loginItemStatus: LoginItemStatus
     @Published public private(set) var shouldSuggestLoginItem: Bool
     @Published public private(set) var operationErrorMessage: String?
+    @Published public private(set) var onboardingCompleted: Bool
+    @Published public private(set) var writerHealth = ActivityWriterHealth(pendingCount: 0, retryCount: 0, droppedCount: 0)
 
     private let monitor: ActivityMonitor
     private let loadStatistics: @Sendable (Date) async -> AppStatisticsSnapshot?
@@ -30,6 +33,7 @@ public final class AppModel: ObservableObject {
     private var observerTokens: [ObserverRegistration] = []
     private var startupTask: Task<Void, Never>?
     private var shutdownTask: Task<Void, Never>?
+    private var statisticsTimerTask: Task<Void, Never>?
 
     public static var live: AppModel {
         get throws {
@@ -44,7 +48,7 @@ public final class AppModel: ObservableObject {
             let monitor = ActivityMonitor(
                 frontmostApp: WorkspaceFrontmostAppProvider(),
                 idleTime: CGEventIdleTimeProvider(),
-                browserDomain: AppleScriptBrowserDomainProvider(),
+                browserDomain: AppleEventBrowserDomainProvider(),
                 writer: writer,
                 pollInterval: ProductMetadata.pollInterval
             )
@@ -56,7 +60,7 @@ public final class AppModel: ObservableObject {
                 statistics: StatisticsService(calendar: calendar, classifier: classifier),
                 calendar: calendar
             )
-            model.start()
+            if model.onboardingCompleted { model.start() }
             return model
         }
     }
@@ -77,12 +81,21 @@ public final class AppModel: ObservableObject {
         self.init(
             monitor: monitor,
             calendar: calendar,
-            loadStatistics: { await loader.load(now: $0) },
+            loadStatistics: { now in
+                await loader.load(now: now, provisional: await monitor.currentIntervalSnapshot())
+            },
             upsertRule: { try await store.upsert($0) },
             deleteRule: { try await store.deleteRule(scope: $0, value: $1) },
             deleteAllActivity: { try await store.deleteAllActivity() },
+            onboardingCompleted: UserDefaults.standard.bool(forKey: "privacyOnboardingCompleted"),
             installsLifecycleObservers: true
         )
+        let model = self
+        Task {
+            await writer.setHealthHandler { health in
+                Task { @MainActor [weak model] in model?.apply(health) }
+            }
+        }
     }
 
     init(
@@ -95,6 +108,7 @@ public final class AppModel: ObservableObject {
         loginItems: any LoginItemManaging = LoginItemManager(),
         loginItemPreferences: any LoginItemPreferenceStoring = UserDefaultsLoginItemPreferenceStore(),
         browserAccess: any BrowserAccessRequesting = AppleEventBrowserAccessRequester(),
+        onboardingCompleted: Bool = true,
         installsLifecycleObservers: Bool
     ) {
         self.monitor = monitor
@@ -106,6 +120,7 @@ public final class AppModel: ObservableObject {
         self.loginItems = loginItems
         self.loginItemPreferences = loginItemPreferences
         self.browserAccess = browserAccess
+        self.onboardingCompleted = onboardingCompleted
         let initialLoginItemStatus = loginItems.status
         let recordedLoginItemChoice = loginItemPreferences.recordedChoice
         if recordedLoginItemChoice == nil && initialLoginItemStatus == .enabled {
@@ -122,6 +137,7 @@ public final class AppModel: ObservableObject {
 
     deinit {
         startupTask?.cancel()
+        statisticsTimerTask?.cancel()
         for observer in observerTokens {
             observer.center.removeObserver(observer.token)
         }
@@ -138,7 +154,10 @@ public final class AppModel: ObservableObject {
 
     public func pause() {
         Task { [weak self, monitor] in
-            await monitor.pause()
+            let flushed = await monitor.pause(flushTimeout: .seconds(2))
+            if !flushed {
+                self?.operationErrorMessage = "활동 기록을 아직 저장하지 못했습니다. 백그라운드에서 다시 시도합니다."
+            }
             await self?.refreshStatistics()
         }
     }
@@ -169,6 +188,14 @@ public final class AppModel: ObservableObject {
         loginItemPreferences.recordedChoice = enabled
         shouldSuggestLoginItem = false
         if enabled { _ = setLoginItemEnabled(true) }
+    }
+
+    public func completeOnboarding(enableLoginItem: Bool, requestBrowserPermission: Bool) async {
+        if enableLoginItem { _ = setLoginItemEnabled(true) }
+        if requestBrowserPermission { _ = await requestBrowserAccess() }
+        UserDefaults.standard.set(true, forKey: "privacyOnboardingCompleted")
+        onboardingCompleted = true
+        start()
     }
 
     @discardableResult
@@ -212,7 +239,12 @@ public final class AppModel: ObservableObject {
     @discardableResult
     public func deleteAllActivity() async -> Bool {
         let wasTracking = await monitor.state.isTracking
-        await monitor.pause()
+        let quiesced = await monitor.pause(flushTimeout: .seconds(2))
+        guard quiesced else {
+            operationErrorMessage = "대기 중인 활동을 안전하게 저장하지 못해 삭제를 중단했습니다. 잠시 후 다시 시도해 주세요."
+            if wasTracking { await monitor.resume() }
+            return false
+        }
         let succeeded: Bool
         do {
             try await deleteAllStoredActivity()
@@ -240,6 +272,7 @@ public final class AppModel: ObservableObject {
 
         removeLifecycleObservers()
         startupTask?.cancel()
+        statisticsTimerTask?.cancel()
         let startupTask = startupTask
         let lifecycle = lifecycle
         let monitor = monitor
@@ -247,7 +280,10 @@ public final class AppModel: ObservableObject {
             await startupTask?.value
             await monitor.setStateHandler(nil)
             await lifecycle?.shutdown()
-            await monitor.stop()
+            let flushed = await monitor.stop(flushTimeout: .seconds(3))
+            if !flushed {
+                await MainActor.run { self.operationErrorMessage = "종료 전 활동 저장이 지연되어 백그라운드 재시도 대기 중입니다." }
+            }
         }
         shutdownTask = task
         await task.value
@@ -262,6 +298,19 @@ public final class AppModel: ObservableObject {
             await monitor.start()
             self?.requestStatisticsRefresh(now: Date())
             await self?.scheduleMidnightBoundaries()
+            self?.startStatisticsTimer()
+        }
+    }
+
+    private func startStatisticsTimer() {
+        statisticsTimerTask?.cancel()
+        statisticsTimerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task<Never, Never>.sleep(for: ProductMetadata.pollInterval) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                await self?.refreshStatistics()
+            }
         }
     }
 
@@ -283,6 +332,10 @@ public final class AppModel: ObservableObject {
         isTracking = state.isTracking
         currentActivity = state.currentActivity
         browserPermissionLimited = state.browserPermissionLimited
+        if let bundleID = state.currentActivity?.appBundleID,
+           bundleID == "com.apple.Safari" || bundleID == "com.google.Chrome" {
+            browserPermissionState = state.browserPermissionLimited ? .limited : .allowed
+        }
     }
 
     private func apply(_ snapshot: AppStatisticsSnapshot) {
@@ -290,6 +343,15 @@ public final class AppModel: ObservableObject {
         week = snapshot.week
         rules = snapshot.rules
         appCategories = snapshot.appCategories
+    }
+
+    private func apply(_ health: ActivityWriterHealth) {
+        writerHealth = health
+        if health.droppedCount > 0 {
+            operationErrorMessage = "저장 오류가 계속되어 일부 오래된 활동이 보존되지 못했습니다."
+        } else if health.retryCount > 0 && health.pendingCount > 0 {
+            operationErrorMessage = "활동 기록 저장을 다시 시도하고 있습니다."
+        }
     }
 
     private func installLifecycleObservers() {
@@ -381,7 +443,8 @@ public final class AppModel: ObservableObject {
     }
 
     private static func bundledRulesData() throws -> Data {
-        guard let url = Bundle.module.url(forResource: "default-rules", withExtension: "json") else {
+        guard let url = Bundle.main.url(forResource: "default-rules", withExtension: "json")
+                ?? Bundle.module.url(forResource: "default-rules", withExtension: "json") else {
             throw CocoaError(.fileNoSuchFile)
         }
         return try Data(contentsOf: url)
@@ -398,6 +461,10 @@ public final class AppModel: ObservableObject {
             timelineBuckets: []
         )
     }
+}
+
+public enum BrowserPermissionState: Equatable, Sendable {
+    case unknown, allowed, limited
 }
 
 private struct ObserverRegistration: @unchecked Sendable {
@@ -430,9 +497,9 @@ private struct StatisticsLoader: Sendable {
     let statistics: StatisticsService
     let calendar: Calendar
 
-    func load(now: Date) async -> AppStatisticsSnapshot? {
+    func load(now: Date, provisional: ActivityInterval? = nil) async -> AppStatisticsSnapshot? {
         guard !Task.isCancelled else { return nil }
-        await writer.flush()
+        _ = await writer.flush(timeout: .milliseconds(250))
         guard !Task.isCancelled else { return nil }
         let dayStart = calendar.startOfDay(for: now)
         guard let rangeStart = calendar.date(byAdding: .day, value: -6, to: dayStart),
@@ -442,7 +509,8 @@ private struct StatisticsLoader: Sendable {
         do {
             async let intervals = store.intervals(from: rangeStart, to: rangeEnd)
             async let rules = store.rules()
-            let (loadedIntervals, loadedRules) = try await (intervals, rules)
+            var (loadedIntervals, loadedRules) = try await (intervals, rules)
+            if let provisional, provisional.duration > 0 { loadedIntervals.append(provisional) }
             guard !Task.isCancelled else { return nil }
             var appCategories: [String: ActivityCategory] = [:]
             for interval in loadedIntervals {

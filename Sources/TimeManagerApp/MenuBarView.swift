@@ -7,6 +7,13 @@ struct MenuBarView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
+        Group {
+            if model.onboardingCompleted { dashboard }
+            else { PrivacyOnboardingView(model: model) }
+        }
+    }
+
+    private var dashboard: some View {
         VStack(alignment: .leading, spacing: 14) {
             trackingHeader
             currentActivityCard
@@ -43,7 +50,7 @@ struct MenuBarView: View {
 
     private var suggestionBinding: Binding<Bool> {
         Binding(
-            get: { model.shouldSuggestLoginItem },
+            get: { model.onboardingCompleted && model.shouldSuggestLoginItem },
             set: { if !$0 && model.shouldSuggestLoginItem { model.recordLoginItemSuggestionChoice(enabled: false) } }
         )
     }
@@ -141,6 +148,33 @@ struct MenuBarView: View {
                 .keyboardShortcut("q", modifiers: .command)
         }
         .buttonStyle(.bordered)
+    }
+}
+
+private struct PrivacyOnboardingView: View {
+    @ObservedObject var model: AppModel
+    @State private var enableLoginItem = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("개인정보 보호 안내", systemImage: "hand.raised.fill").font(.title3.bold())
+            Text("시간관리는 활동 시간을 Mac 안에만 저장합니다.")
+            Text("저장: 앱 이름·번들 식별자, 웹사이트 도메인, 분류, 시작·종료 시각")
+            Text("저장하지 않음: 페이지 내용·제목, 전체 주소, 키 입력, 화면 캡처, 입력한 텍스트")
+                .foregroundStyle(.secondary)
+            Text("브라우저 권한을 허용하지 않아도 Safari·Chrome을 앱 단위로 안전하게 기록할 수 있습니다.")
+                .font(.caption)
+            Toggle("로그인할 때 자동 실행", isOn: $enableLoginItem)
+            Button("브라우저 권한 확인 후 시작") {
+                Task { await model.completeOnboarding(enableLoginItem: enableLoginItem, requestBrowserPermission: true) }
+            }.buttonStyle(.borderedProminent)
+            Button("권한 없이 앱 단위로 시작") {
+                Task { await model.completeOnboarding(enableLoginItem: enableLoginItem, requestBrowserPermission: false) }
+            }
+            Text("선택은 나중에 설정에서 변경할 수 있습니다.").font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .frame(width: 390)
     }
 }
 

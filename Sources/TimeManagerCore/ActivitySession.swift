@@ -39,11 +39,13 @@ public struct ActivitySessionMachine: Sendable {
     }
 
     private let idleThreshold: TimeInterval
+    private let wallClockTolerance: TimeInterval
     private var openInterval: OpenInterval?
     private var lastEmittedEnd: Date?
 
-    public init(idleThreshold: TimeInterval) {
+    public init(idleThreshold: TimeInterval, wallClockTolerance: TimeInterval = 5) {
         self.idleThreshold = idleThreshold
+        self.wallClockTolerance = max(0, wallClockTolerance)
     }
 
     public mutating func handle(
@@ -56,7 +58,8 @@ public struct ActivitySessionMachine: Sendable {
             if lastInputAgo >= idleThreshold {
                 return closeForIdle(
                     at: monotonicTime,
-                    lastInputAgo: lastInputAgo
+                    lastInputAgo: lastInputAgo,
+                    wallTime: wallTime
                 )
             }
 
@@ -69,13 +72,12 @@ public struct ActivitySessionMachine: Sendable {
                 return []
             }
 
-            let closed = close(at: monotonicTime)
-            let successorStart = closed.map { max(wallTime, $0.end) } ?? wallTime
-            open(identity: identity, at: monotonicTime, wallTime: successorStart)
+            let closed = close(at: monotonicTime, wallTime: wallTime)
+            openExactly(identity: identity, at: monotonicTime, wallTime: wallTime)
             return closed.map { [$0] } ?? []
 
         case .pause, .sleep, .terminate:
-            return close(at: monotonicTime).map { [$0] } ?? []
+            return close(at: monotonicTime, wallTime: wallTime).map { [$0] } ?? []
 
         case .dayBoundary:
             guard let current = openInterval else {
@@ -86,6 +88,15 @@ public struct ActivitySessionMachine: Sendable {
             openExactly(identity: current.identity, at: monotonicTime, wallTime: wallTime)
             return closed.map { [$0] } ?? []
         }
+    }
+
+    /// A privacy-safe, in-memory view of the current interval. It never closes or persists it.
+    public func snapshot(at monotonicTime: TimeInterval, wallTime: Date) -> ActivityInterval? {
+        guard let current = openInterval else { return nil }
+        let elapsed = max(0, monotonicTime - current.monotonicStart)
+        let expectedEnd = current.wallStart.addingTimeInterval(elapsed)
+        guard abs(wallTime.timeIntervalSince(expectedEnd)) <= wallClockTolerance else { return nil }
+        return ActivityInterval(identity: current.identity, start: current.wallStart, end: expectedEnd)
     }
 
     private mutating func open(
@@ -113,7 +124,7 @@ public struct ActivitySessionMachine: Sendable {
         )
     }
 
-    private mutating func close(at monotonicTime: TimeInterval) -> ActivityInterval? {
+    private mutating func close(at monotonicTime: TimeInterval, wallTime: Date) -> ActivityInterval? {
         guard let current = openInterval else {
             return nil
         }
@@ -121,6 +132,12 @@ public struct ActivitySessionMachine: Sendable {
         openInterval = nil
         let elapsed = max(0, monotonicTime - current.monotonicStart)
         let end = current.wallStart.addingTimeInterval(elapsed)
+        guard abs(wallTime.timeIntervalSince(end)) <= wallClockTolerance else {
+            // The civil clock moved materially. Discard this ambiguous interval; callers
+            // re-anchor any successor at the observed wall time.
+            return nil
+        }
+        guard lastEmittedEnd.map({ current.wallStart >= $0 }) ?? true else { return nil }
         let interval = ActivityInterval(
             identity: current.identity,
             start: current.wallStart,
@@ -136,6 +153,9 @@ public struct ActivitySessionMachine: Sendable {
         }
 
         openInterval = nil
+        guard wallTime >= current.wallStart,
+              lastEmittedEnd.map({ current.wallStart >= $0 }) ?? true
+        else { return nil }
         let interval = ActivityInterval(
             identity: current.identity,
             start: current.wallStart,
@@ -147,13 +167,20 @@ public struct ActivitySessionMachine: Sendable {
 
     private mutating func closeForIdle(
         at monotonicTime: TimeInterval,
-        lastInputAgo: TimeInterval
+        lastInputAgo: TimeInterval,
+        wallTime: Date
     ) -> [ActivityInterval] {
         guard let current = openInterval else {
             return []
         }
 
         openInterval = nil
+        let elapsed = max(0, monotonicTime - current.monotonicStart)
+        let expectedWall = current.wallStart.addingTimeInterval(elapsed)
+        guard abs(wallTime.timeIntervalSince(expectedWall)) <= wallClockTolerance else {
+            return []
+        }
+        guard lastEmittedEnd.map({ current.wallStart >= $0 }) ?? true else { return [] }
         let retainedDuration = max(
             0,
             monotonicTime - current.monotonicStart - lastInputAgo

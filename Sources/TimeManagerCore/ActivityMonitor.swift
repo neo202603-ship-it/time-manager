@@ -102,6 +102,11 @@ public actor ActivityMonitor {
         handler?(state)
     }
 
+    public func currentIntervalSnapshot() -> ActivityInterval? {
+        let instant = clock.now()
+        return machine.snapshot(at: instant.monotonic, wallTime: instant.wall)
+    }
+
     public func start() {
         guard loopTask == nil, mode != .stopping, mode != .stopped else { return }
         mode = .active
@@ -172,11 +177,17 @@ public actor ActivityMonitor {
     }
 
     public func pause() async {
-        guard mode == .active else { return }
+        _ = await pause(flushTimeout: nil)
+    }
+
+    public func pause(flushTimeout: Duration?) async -> Bool {
+        guard mode == .active else { return true }
         mode = .paused
         publish(isTracking: false, clearCurrentActivity: true)
         await emit(.pause)
+        if let flushTimeout { return await writer.flush(timeout: flushTimeout) }
         await writer.flush()
+        return true
     }
 
     public func resume() {
@@ -211,13 +222,18 @@ public actor ActivityMonitor {
     }
 
     public func stop() async {
+        _ = await stop(flushTimeout: nil)
+    }
+
+    public func stop(flushTimeout: Duration?) async -> Bool {
         if mode == .stopping {
             await withCheckedContinuation { stopWaiters.append($0) }
-            return
+            return true
         }
         guard mode != .stopped else {
+            if let flushTimeout { return await writer.flush(timeout: flushTimeout) }
             await writer.flush()
-            return
+            return true
         }
 
         mode = .stopping
@@ -225,7 +241,9 @@ public actor ActivityMonitor {
         let task = loopTask
         task?.cancel()
         await emit(.terminate)
-        await writer.flush()
+        let flushed: Bool
+        if let flushTimeout { flushed = await writer.flush(timeout: flushTimeout) }
+        else { await writer.flush(); flushed = true }
         await task?.value
         loopTask = nil
         loopID = nil
@@ -233,6 +251,7 @@ public actor ActivityMonitor {
         let waiters = stopWaiters
         stopWaiters.removeAll()
         waiters.forEach { $0.resume() }
+        return flushed
     }
 
     private func runLoop(id: UUID) async {

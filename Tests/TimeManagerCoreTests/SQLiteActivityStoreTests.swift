@@ -45,6 +45,17 @@ final class SQLiteActivityStoreTests: XCTestCase {
         XCTAssertTrue(savedIntervals.isEmpty)
     }
 
+    func testNegativeDurationIntervalIsRejectedWithoutSQLiteDetailsOrPersistence() async throws {
+        let store = try SQLiteActivityStore(path: ":memory:")
+        let end = Date(timeIntervalSince1970: 10)
+        try await store.insert(ActivityInterval(identity: identity, start: end.addingTimeInterval(5), end: end))
+        let saved = try await store.intervals(from: .distantPast, to: .distantFuture)
+        XCTAssertTrue(saved.isEmpty)
+        let diagnostic = ActivityStoreError(code: 1, operation: "insert activity").description
+        XCTAssertFalse(diagnostic.contains("/Users/"))
+        XCTAssertFalse(diagnostic.contains("https://"))
+    }
+
     func testDeleteRuleRemovesOnlyMatchingScopeAndValue() async throws {
         let store = try SQLiteActivityStore(path: ":memory:")
         try await store.upsert(.init(scope: .app, value: "shared", category: .productive, source: .user))
@@ -173,6 +184,24 @@ final class SQLiteActivityStoreTests: XCTestCase {
         await store.setFailing(false)
         await sleeper.resume()
         await flush.value
+    }
+
+    func testPersistentFailurePublishesHealthAndBoundedFlushTimesOut() async {
+        let store = ControlledActivityStore(failing: true)
+        let sleeper = ControlledSleeper()
+        let writer = RetryingActivityWriter(store: store, sleep: sleeper.sleep)
+        await writer.enqueue(makeInterval(index: 1))
+        await sleeper.waitUntilSleeping()
+
+        let flushed = await writer.flush(timeout: .milliseconds(20))
+        let health = await writer.health
+
+        XCTAssertFalse(flushed)
+        XCTAssertEqual(health.pendingCount, 1)
+        XCTAssertGreaterThanOrEqual(health.retryCount, 1)
+        XCTAssertEqual(health.droppedCount, 0)
+        await store.setFailing(false)
+        await sleeper.resume()
     }
 
     private func makeInterval(index: Int) -> ActivityInterval {

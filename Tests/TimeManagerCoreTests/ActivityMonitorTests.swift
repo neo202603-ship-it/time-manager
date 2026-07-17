@@ -77,6 +77,20 @@ final class ActivityMonitorTests: XCTestCase {
         XCTAssertTrue(completedAfterRelease)
     }
 
+    func testPauseAndShutdownReturnWithinBudgetWhenPersistenceStaysUnavailable() async {
+        let writer = PermanentlyFailingFlushWriter()
+        let monitor = makeMonitor(clock: FakeClock(wall: Date(timeIntervalSince1970: 1_000), monotonic: 0), apps: FakeApps(codex), writer: writer)
+        await monitor.tick()
+        let paused = await monitor.pause(flushTimeout: .milliseconds(10))
+        XCTAssertFalse(paused)
+        await monitor.resume()
+        await monitor.tick()
+        let stopped = await monitor.stop(flushTimeout: .milliseconds(10))
+        XCTAssertFalse(stopped)
+        let state = await monitor.state
+        XCTAssertFalse(state.isTracking)
+    }
+
     func testIdleClosesAtLastInputAndFreshInputStartsNewInterval() async {
         let fixture = Fixture(app: codex, idleThreshold: 300)
         await fixture.monitor.tick()
@@ -258,6 +272,12 @@ final class ActivityMonitorTests: XCTestCase {
         XCTAssertEqual(saved[1].start, midnight)
         XCTAssertEqual(saved[1].end, start.addingTimeInterval(25))
     }
+}
+
+private actor PermanentlyFailingFlushWriter: ActivityIntervalWriting {
+    func enqueue(_ interval: ActivityInterval) {}
+    func flush() async {}
+    func flush(timeout: Duration) async -> Bool { false }
 }
 
 private func makeMonitor(
