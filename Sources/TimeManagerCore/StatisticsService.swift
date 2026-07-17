@@ -85,6 +85,10 @@ public struct StatisticsService: Sendable {
         }
     }
 
+    public func appCategory(for activity: ActivityIdentity, rules: [Rule]) -> ActivityCategory {
+        classifier.classifyApp(activity, userRules: rules)
+    }
+
     private func summarize(date: Date, intervals: [ActivityInterval], rules: [Rule]) -> DailySummary {
         guard let dayEnd = calendar.date(byAdding: .day, value: 1, to: date) else {
             return emptySummary(for: date)

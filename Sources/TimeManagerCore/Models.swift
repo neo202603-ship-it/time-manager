@@ -132,7 +132,11 @@ public struct RuleCandidate: Identifiable, Equatable, Sendable {
 }
 
 public enum RulePresentation {
-    public static func candidates(rules: [Rule], activities: [ActivityTotal]) -> [RuleCandidate] {
+    public static func candidates(
+        rules: [Rule],
+        activities: [ActivityTotal],
+        appCategories: [String: ActivityCategory]
+    ) -> [RuleCandidate] {
         var candidates: [String: RuleCandidate] = [:]
 
         for activity in activities {
@@ -140,7 +144,7 @@ public enum RulePresentation {
                 scope: .app,
                 value: activity.identity.appBundleID,
                 displayName: activity.identity.appName,
-                category: activity.category,
+                category: appCategories[activity.identity.appBundleID] ?? .neutral,
                 isSaved: false
             )
             candidates[app.id] = app

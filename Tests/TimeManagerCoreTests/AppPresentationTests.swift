@@ -50,10 +50,46 @@ final class AppPresentationTests: XCTestCase {
         )
         let saved = Rule(scope: .domain, value: "example.com", category: .productive, source: .user)
 
-        let candidates = RulePresentation.candidates(rules: [saved], activities: [activity])
+        let candidates = RulePresentation.candidates(
+            rules: [saved],
+            activities: [activity],
+            appCategories: ["com.apple.Safari": .neutral]
+        )
 
         XCTAssertEqual(candidates.map(\.value), ["com.apple.Safari", "example.com"])
         XCTAssertEqual(candidates.map(\.category), [.neutral, .productive])
         XCTAssertEqual(candidates.map(\.displayName), ["Safari", "example.com"])
+    }
+
+    func testBrowserAppCandidateUsesAppScopeClassificationIndependentOfDomainOrder() throws {
+        let defaults = try JSONEncoder().encode([
+            Rule(scope: .app, value: "com.apple.Safari", category: .productive, source: .bundled)
+        ])
+        let classifier = try ClassificationEngine(defaultRulesData: defaults)
+        let first = ActivityTotal(
+            identity: ActivityIdentity(appBundleID: "com.apple.Safari", appName: "Safari", domain: "work.example"),
+            category: .productive,
+            seconds: 60
+        )
+        let second = ActivityTotal(
+            identity: ActivityIdentity(appBundleID: "com.apple.Safari", appName: "Safari", domain: "video.example"),
+            category: .unproductive,
+            seconds: 120
+        )
+        let appCategory = classifier.classifyApp(first.identity, userRules: [])
+
+        let forward = RulePresentation.candidates(
+            rules: [],
+            activities: [first, second],
+            appCategories: [first.identity.appBundleID: appCategory]
+        )
+        let reversed = RulePresentation.candidates(
+            rules: [],
+            activities: [second, first],
+            appCategories: [first.identity.appBundleID: appCategory]
+        )
+
+        XCTAssertEqual(forward.first { $0.scope == .app }?.category, .productive)
+        XCTAssertEqual(reversed.first { $0.scope == .app }?.category, .productive)
     }
 }

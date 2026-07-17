@@ -10,6 +10,7 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var today: DailySummary
     @Published public private(set) var week: [DailySummary] = []
     @Published public private(set) var rules: [Rule] = []
+    @Published public private(set) var appCategories: [String: ActivityCategory] = [:]
     @Published public private(set) var browserPermissionLimited = false
     @Published public private(set) var operationErrorMessage: String?
 
@@ -156,15 +157,20 @@ public final class AppModel: ObservableObject {
 
     @discardableResult
     public func deleteAllActivity() async -> Bool {
+        let wasTracking = await monitor.state.isTracking
+        await monitor.pause()
+        let succeeded: Bool
         do {
             try await deleteAllStoredActivity()
             operationErrorMessage = nil
             await refreshStatistics()
-            return true
+            succeeded = true
         } catch {
             operationErrorMessage = "기록을 삭제하지 못했습니다."
-            return false
+            succeeded = false
         }
+        if wasTracking { await monitor.resume() }
+        return succeeded
     }
 
     public func refreshStatistics(now: Date = Date()) async {
@@ -229,6 +235,7 @@ public final class AppModel: ObservableObject {
         today = snapshot.today
         week = snapshot.week
         rules = snapshot.rules
+        appCategories = snapshot.appCategories
     }
 
     private func installLifecycleObservers() {
@@ -348,11 +355,18 @@ struct AppStatisticsSnapshot: Sendable {
     let today: DailySummary
     let week: [DailySummary]
     let rules: [Rule]
+    let appCategories: [String: ActivityCategory]
 
-    init(today: DailySummary, week: [DailySummary], rules: [Rule] = []) {
+    init(
+        today: DailySummary,
+        week: [DailySummary],
+        rules: [Rule] = [],
+        appCategories: [String: ActivityCategory] = [:]
+    ) {
         self.today = today
         self.week = week
         self.rules = rules
+        self.appCategories = appCategories
     }
 }
 
@@ -376,10 +390,18 @@ private struct StatisticsLoader: Sendable {
             async let rules = store.rules()
             let (loadedIntervals, loadedRules) = try await (intervals, rules)
             guard !Task.isCancelled else { return nil }
+            var appCategories: [String: ActivityCategory] = [:]
+            for interval in loadedIntervals {
+                appCategories[interval.identity.appBundleID] = statistics.appCategory(
+                    for: interval.identity,
+                    rules: loadedRules
+                )
+            }
             return AppStatisticsSnapshot(
                 today: statistics.today(now: now, intervals: loadedIntervals, rules: loadedRules),
                 week: statistics.week(endingAt: now, intervals: loadedIntervals, rules: loadedRules),
-                rules: loadedRules
+                rules: loadedRules,
+                appCategories: appCategories
             )
         } catch {
             return nil

@@ -198,7 +198,11 @@ private struct RulesDetailView: View {
     @State private var searchText = ""
 
     private var candidates: [RuleCandidate] {
-        RulePresentation.candidates(rules: model.rules, activities: model.today.activityTotals)
+        RulePresentation.candidates(
+            rules: model.rules,
+            activities: model.today.activityTotals,
+            appCategories: model.appCategories
+        )
             .filter { searchText.isEmpty || $0.displayName.localizedCaseInsensitiveContains(searchText) || $0.value.localizedCaseInsensitiveContains(searchText) }
     }
 
@@ -219,12 +223,23 @@ private struct RulesDetailView: View {
 private struct RuleRow: View {
     let candidate: RuleCandidate
     @ObservedObject var model: AppModel
-    @State private var category: ActivityCategory
+    @StateObject private var rowModel: RuleRowModel
 
     init(candidate: RuleCandidate, model: AppModel) {
         self.candidate = candidate
         self.model = model
-        _category = State(initialValue: candidate.category)
+        _rowModel = StateObject(
+            wrappedValue: RuleRowModel(candidate: candidate) { category in
+                await model.saveRule(
+                    .init(
+                        scope: candidate.scope,
+                        value: candidate.value,
+                        category: category,
+                        source: .user
+                    )
+                )
+            }
+        )
     }
 
     var body: some View {
@@ -236,17 +251,18 @@ private struct RuleRow: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Picker("분류", selection: $category) {
+            Picker(
+                "분류",
+                selection: Binding(
+                    get: { rowModel.category },
+                    set: { category in Task { await rowModel.select(category) } }
+                )
+            ) {
                 Label("생산적", systemImage: ActivityPresentation.categorySymbol(.productive)).tag(ActivityCategory.productive)
                 Label("중립", systemImage: ActivityPresentation.categorySymbol(.neutral)).tag(ActivityCategory.neutral)
                 Label("비생산적", systemImage: ActivityPresentation.categorySymbol(.unproductive)).tag(ActivityCategory.unproductive)
             }
             .frame(width: 145)
-            .onChange(of: category) { _, newValue in
-                Task {
-                    await model.saveRule(.init(scope: candidate.scope, value: candidate.value, category: newValue, source: .user))
-                }
-            }
             if candidate.isSaved {
                 Button("규칙 삭제", systemImage: "trash") {
                     Task { await model.removeRule(scope: candidate.scope, value: candidate.value) }
@@ -256,5 +272,40 @@ private struct RuleRow: View {
             }
         }
         .padding(.vertical, 4)
+        .onChange(of: candidate) { _, refreshed in
+            rowModel.update(refreshed)
+        }
+    }
+}
+
+@MainActor
+final class RuleRowModel: ObservableObject {
+    typealias Save = @MainActor (ActivityCategory) async -> Bool
+
+    @Published private(set) var category: ActivityCategory
+    private var candidate: RuleCandidate
+    private let save: Save
+    private var selectionID = UUID()
+
+    init(candidate: RuleCandidate, save: @escaping Save) {
+        self.candidate = candidate
+        self.category = candidate.category
+        self.save = save
+    }
+
+    func update(_ candidate: RuleCandidate) {
+        self.candidate = candidate
+        category = candidate.category
+        selectionID = UUID()
+    }
+
+    func select(_ newCategory: ActivityCategory) async {
+        guard newCategory != category else { return }
+        let id = UUID()
+        selectionID = id
+        category = newCategory
+        let accepted = await save(newCategory)
+        guard selectionID == id else { return }
+        if !accepted { category = candidate.category }
     }
 }

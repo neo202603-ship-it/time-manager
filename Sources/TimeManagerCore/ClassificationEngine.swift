@@ -24,6 +24,17 @@ public struct ClassificationEngine: Sendable {
         return .neutral
     }
 
+    public func classifyApp(_ activity: ActivityIdentity, userRules: [Rule]) -> ActivityCategory {
+        classify(
+            ActivityIdentity(
+                appBundleID: activity.appBundleID,
+                appName: activity.appName,
+                domain: nil
+            ),
+            userRules: userRules
+        )
+    }
+
     private func matches(_ rule: Rule, activity: ActivityIdentity) -> Bool {
         switch rule.scope {
         case .app:

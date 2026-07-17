@@ -107,6 +107,62 @@ final class AppModelTests: XCTestCase {
         await model.shutdown()
     }
 
+    func testDeletingActivityQuiescesOpenIntervalAndRestoresTrackingWithoutRecreatingHistory() async {
+        let writer = DeletionIntegrationWriter()
+        let clock = AppFakeClock()
+        let monitor = makeMonitor(writer: writer, clock: clock)
+        let emptySummary = Self.emptySummary
+        let model = AppModel(
+            monitor: monitor,
+            calendar: utcCalendar,
+            loadStatistics: { _ in
+                AppStatisticsSnapshot(today: emptySummary, week: [], rules: [])
+            },
+            deleteAllActivity: { await writer.deleteAll() },
+            installsLifecycleObservers: false
+        )
+        model.start()
+        await model.waitForStartup()
+        await monitor.tick()
+        clock.advance(by: 30)
+
+        let didDelete = await model.deleteAllActivity()
+        await eventually { model.isTracking }
+        let trackingWasRestored = model.isTracking
+        await model.shutdown()
+
+        XCTAssertTrue(didDelete)
+        XCTAssertTrue(trackingWasRestored)
+        let persistedCount = await writer.persistedCount
+        let pendingCount = await writer.pendingCount
+        XCTAssertEqual(persistedCount, 0)
+        XCTAssertEqual(pendingCount, 0)
+    }
+
+    func testRuleRowModelSynchronizesCandidateAndRollsBackRejectedSave() async {
+        let original = RuleCandidate(
+            scope: .app,
+            value: "com.apple.Safari",
+            displayName: "Safari",
+            category: .neutral,
+            isSaved: false
+        )
+        let row = RuleRowModel(candidate: original) { _ in false }
+
+        await row.select(.productive)
+        XCTAssertEqual(row.category, .neutral)
+
+        let refreshed = RuleCandidate(
+            scope: original.scope,
+            value: original.value,
+            displayName: original.displayName,
+            category: .unproductive,
+            isSaved: true
+        )
+        row.update(refreshed)
+        XCTAssertEqual(row.category, .unproductive)
+    }
+
     private var utcCalendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
@@ -137,6 +193,14 @@ final class AppModelTests: XCTestCase {
             writer: writer,
             sleeper: AppGateSleeper()
         )
+    }
+
+    private func eventually(condition: @escaping @MainActor () -> Bool) async {
+        for _ in 0..<1_000 {
+            if condition() { return }
+            await Task.yield()
+        }
+        XCTFail("Condition was not satisfied")
     }
 
     private static let emptySummary = DailySummary(
@@ -184,6 +248,27 @@ private struct AppFakeBrowser: BrowserDomainProviding {
 private actor AppMemoryWriter: ActivityIntervalWriting {
     func enqueue(_ interval: ActivityInterval) {}
     func flush() {}
+}
+
+private actor DeletionIntegrationWriter: ActivityIntervalWriting {
+    private var pending: [ActivityInterval] = []
+    private var persisted: [ActivityInterval] = []
+
+    var pendingCount: Int { pending.count }
+    var persistedCount: Int { persisted.count }
+
+    func enqueue(_ interval: ActivityInterval) {
+        pending.append(interval)
+    }
+
+    func flush() {
+        persisted.append(contentsOf: pending)
+        pending.removeAll()
+    }
+
+    func deleteAll() {
+        persisted.removeAll()
+    }
 }
 
 private actor CancellationAwareDelayedWriter: ActivityIntervalWriting {
