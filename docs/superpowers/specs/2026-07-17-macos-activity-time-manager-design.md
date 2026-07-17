@@ -1,150 +1,150 @@
-# macOS Activity Time Manager Design
+# macOS 앱 활동 시간관리 앱 설계
 
-## Goal
+## 목표
 
-Build a lightweight native macOS menu bar app that automatically measures active app and website usage, classifies each activity as productive, unproductive, or neutral, and presents useful daily and seven-day summaries. The first version runs entirely on the user's Mac and requires no account or cloud service.
+현재 사용 중인 앱과 웹사이트의 시간을 자동으로 측정하고, 각 활동을 생산적·비생산적·중립으로 분류해 오늘과 최근 7일의 통계를 보여주는 가벼운 macOS 메뉴 막대 앱을 만든다. 첫 버전은 사용자 계정이나 클라우드 서비스 없이 모든 기능을 Mac 내부에서 실행한다.
 
-## Product Decisions
+## 확정된 제품 방향
 
-- Target macOS only and use native SwiftUI and AppKit.
-- Start automatically at login and track in the background until paused.
-- Detect the active Safari or Chrome domain, not only the browser application.
-- Provide default classifications that users can override permanently.
-- Store all activity and rules locally.
-- Exclude periods with at least five minutes of keyboard and pointer inactivity.
-- Show a compact card-based menu bar summary and a separate detailed window.
-- Include today and trailing seven-day statistics. Notifications and blocking are outside the first version.
+- macOS만 지원하며 SwiftUI와 AppKit으로 네이티브 앱을 만든다.
+- 로그인할 때 자동 실행되고, 사용자가 일시정지하기 전까지 백그라운드에서 추적한다.
+- 브라우저 앱 전체가 아니라 Safari와 Chrome의 현재 활성 도메인을 감지한다.
+- 기본 분류 규칙을 제공하고 사용자가 언제든 변경할 수 있게 한다.
+- 모든 활동 기록과 사용자 규칙은 Mac 내부에만 저장한다.
+- 키보드와 포인터 입력이 5분 이상 없었던 구간은 사용 시간에서 제외한다.
+- 메뉴 막대에는 간결한 카드형 요약을 표시하고, 상세 통계는 별도 창에서 제공한다.
+- 오늘과 최근 7일 통계를 제공한다. 알림과 앱·웹사이트 차단은 첫 버전에 포함하지 않는다.
 
-## User Experience
+## 사용자 경험
 
-### First Run
+### 첫 실행
 
-The onboarding flow explains what is collected and why before requesting browser automation access. It also offers login-item registration. The app states explicitly that it stores app identity, website domain, classification, and timestamps, but never page content, page titles, keystrokes, screenshots, or typed text.
+온보딩 화면에서 수집하는 정보와 목적을 먼저 설명한 뒤 브라우저 자동화 권한을 요청한다. 로그인 항목 등록도 이 과정에서 제안한다. 앱 이름, 앱 번들 식별자, 웹사이트 도메인, 분류, 사용 시작·종료 시각만 저장하며 페이지 내용, 페이지 제목, 키 입력, 화면 캡처, 사용자가 입력한 텍스트는 저장하지 않는다고 명확히 안내한다.
 
-If browser automation access is denied, onboarding completes successfully and explains that browser activity will be measured only at the application level. The user can retry the permission flow later from Settings.
+브라우저 자동화 권한을 거부해도 온보딩은 정상적으로 완료된다. 이때 브라우저 활동은 웹사이트가 아닌 Safari 또는 Chrome 앱 단위로 측정된다고 설명한다. 사용자는 나중에 설정 화면에서 권한 요청을 다시 시도할 수 있다.
 
-### Menu Bar Popover
+### 메뉴 막대 팝오버
 
-The chosen card-based layout shows:
+선택한 카드형 화면에는 다음 정보를 표시한다.
 
-- Tracking state and the currently active app or domain.
-- Today's productive and unproductive time.
-- Today's productivity score.
-- A compact time-of-day activity timeline.
-- The most-used apps and domains.
-- Controls to pause or resume tracking and open the detailed window.
+- 추적 상태와 현재 활성 앱 또는 도메인
+- 오늘의 생산적 시간과 비생산적 시간
+- 오늘의 생산성 점수
+- 시간대별 활동을 압축해 보여주는 타임라인
+- 가장 오래 사용한 앱과 도메인
+- 추적 일시정지·재개 버튼과 상세 창 열기 버튼
 
-The productivity score is `productive classified time / (productive time + unproductive time) * 100`. Neutral and idle time do not affect the score. If no productive or unproductive time exists, the score is displayed as unavailable rather than zero.
+생산성 점수는 `생산적 시간 / (생산적 시간 + 비생산적 시간) × 100`으로 계산한다. 중립 시간과 자리 비움 시간은 점수 계산에서 제외한다. 생산적·비생산적 시간이 모두 없으면 0점이 아니라 계산할 수 없는 상태로 표시한다.
 
-### Detailed Window
+### 상세 창
 
-The detailed window contains three destinations:
+상세 창은 세 화면으로 구성한다.
 
-1. **Today:** app and domain totals plus a chronological activity timeline.
-2. **Week:** the current day and previous six local calendar days, with daily scores, daily totals, and most-used items.
-3. **Rules:** searchable classification rules with controls to mark an item productive, unproductive, or neutral.
+1. **오늘:** 앱·도메인별 사용 시간과 시간순 활동 타임라인
+2. **주간:** 오늘을 포함한 최근 7개 현지 날짜의 일별 점수, 일별 사용 시간, 가장 오래 사용한 항목
+3. **분류 규칙:** 분류 항목 검색과 생산적·비생산적·중립 변경 기능
 
-Changing a rule immediately reclassifies matching historical activity so all visible totals remain consistent. The raw activity identity is retained independently of its current classification.
+사용자가 규칙을 변경하면 일치하는 과거 활동도 즉시 다시 분류해 화면의 모든 합계를 일관되게 갱신한다. 활동의 원래 앱·도메인 정보는 현재 분류와 독립적으로 보존한다.
 
-## Default Classification
+## 기본 분류 규칙
 
-Rules match stable identities rather than display names:
+표시 이름 대신 변하지 않는 식별자를 기준으로 규칙을 적용한다.
 
-- Applications match by bundle identifier.
-- Websites match by normalized registrable domain when available and by normalized host otherwise.
-- A user rule overrides a bundled default rule.
-- A domain rule overrides the enclosing browser application's rule.
-- Unknown applications and domains are neutral.
+- 앱은 번들 식별자로 일치 여부를 판단한다.
+- 웹사이트는 가능하면 정규화된 등록 가능 도메인을 사용하고, 그렇지 않으면 정규화된 호스트를 사용한다.
+- 사용자 규칙은 앱에 내장된 기본 규칙보다 우선한다.
+- 도메인 규칙은 브라우저 앱 규칙보다 우선한다.
+- 규칙이 없는 앱과 도메인은 중립으로 분류한다.
 
-Initial productive examples include Codex, Xcode, Terminal, Visual Studio Code, and GitHub. Initial unproductive examples include YouTube, Netflix, Instagram, and TikTok. The implementation plan must define the exact bundle identifiers and domains in a versioned default-rule fixture rather than relying on localized application names.
+초기 생산적 항목에는 Codex, Xcode, Terminal, Visual Studio Code, GitHub를 포함한다. 초기 비생산적 항목에는 YouTube, Netflix, Instagram, TikTok을 포함한다. 구현 계획에서는 현지화된 앱 이름에 의존하지 않고 정확한 번들 식별자와 도메인을 버전 관리되는 기본 규칙 데이터로 정의한다.
 
-## Architecture
+## 시스템 구조
 
-### ActivityMonitor
+### 활동 감시기(ActivityMonitor)
 
-Polls the frontmost application every five seconds through macOS workspace APIs. It owns the lifecycle of the current activity interval but delegates browser context, idle detection, classification, and persistence to focused components.
+macOS 작업 공간 API를 사용해 5초마다 현재 활성 앱을 확인한다. 현재 활동 구간의 시작과 종료를 관리하되, 브라우저 정보 확인, 자리 비움 감지, 분류, 저장은 각각 독립된 구성 요소에 위임한다.
 
-### BrowserContextProvider
+### 브라우저 정보 제공기(BrowserContextProvider)
 
-When Safari or Chrome is frontmost, requests the active tab URL through the browser's supported Apple Events interface and reduces it to a domain. It must not persist or log the full URL. Other browsers fall back to application-level tracking in the first version.
+Safari 또는 Chrome이 활성 앱이면 해당 브라우저가 지원하는 Apple Events 인터페이스를 통해 현재 탭의 URL을 요청하고 도메인만 추출한다. 전체 URL은 저장하거나 로그에 남기지 않는다. 첫 버전에서 다른 브라우저는 앱 단위로만 추적한다.
 
-### IdleDetector
+### 자리 비움 감지기(IdleDetector)
 
-Measures time since the last relevant keyboard or pointer event. Once inactivity reaches five minutes, it closes the activity interval at the timestamp of the last input, preventing the five-minute threshold itself from being counted as active time. Tracking resumes with a new interval after input returns.
+마지막 키보드 또는 포인터 입력 이후 경과 시간을 측정한다. 입력이 없는 시간이 5분에 도달하면 현재 활동 구간의 종료 시각을 마지막 입력 시각으로 지정한다. 따라서 자리 비움 판단을 위한 5분 자체도 활성 시간에 포함되지 않는다. 입력이 다시 감지되면 새 활동 구간을 시작한다.
 
-### ClassificationEngine
+### 분류 엔진(ClassificationEngine)
 
-Resolves an activity identity against user rules and bundled defaults using the documented precedence order. It exposes classification independently from storage and UI so rule behavior can be unit tested.
+정의된 우선순위에 따라 활동 식별자를 사용자 규칙과 기본 규칙에 대조한다. 저장소나 화면과 분리된 인터페이스를 제공해 규칙 동작을 독립적으로 단위 테스트할 수 있게 한다.
 
-### ActivityStore
+### 활동 저장소(ActivityStore)
 
-Persists activity intervals, classification rules, and app settings in a local SQLite-backed store. An interval contains a stable app identity, optional domain, start time, end time, and source metadata needed for diagnostics. Classification is computed from current rules rather than permanently embedded as the sole source of truth.
+활동 구간, 분류 규칙, 앱 설정을 Mac 내부의 SQLite 기반 저장소에 보관한다. 각 활동 구간에는 고정된 앱 식별자, 선택적 도메인, 시작 시각, 종료 시각, 문제 진단에 필요한 최소 출처 정보를 담는다. 현재 분류 결과만 영구적인 원본으로 저장하지 않고, 보관된 활동 식별자와 최신 규칙으로 분류를 다시 계산할 수 있게 한다.
 
-### StatisticsService
+### 통계 서비스(StatisticsService)
 
-Aggregates intervals by local calendar boundaries into daily totals, productivity scores, application and domain totals, and timeline buckets. Calculations use actual elapsed time and split intervals that cross midnight.
+활동 구간을 현지 날짜 경계에 맞춰 집계해 일별 합계, 생산성 점수, 앱·도메인별 합계, 타임라인 구간을 만든다. 실제 경과 시간을 사용하며 자정을 넘는 활동 구간은 날짜별로 분할한다.
 
-### MenuBarUI and DetailUI
+### 메뉴 막대 화면과 상세 화면(MenuBarUI, DetailUI)
 
-SwiftUI views observe tracking state and computed statistics. The menu bar popover stays compact; the detailed window owns exploration and rule editing. Neither view performs monitoring or aggregation itself.
+SwiftUI 화면은 추적 상태와 계산된 통계를 구독한다. 메뉴 막대 팝오버는 핵심 정보만 간결하게 유지하고, 상세 창은 기록 탐색과 규칙 편집을 담당한다. 화면 계층에서는 활동 감시나 통계 집계를 직접 수행하지 않는다.
 
-### LoginItemManager
+### 로그인 항목 관리자(LoginItemManager)
 
-Uses the supported macOS Service Management API to register or remove the app as a login item and reports the actual system state in Settings.
+macOS가 지원하는 Service Management API로 로그인 항목을 등록하거나 해제한다. 설정 화면에는 저장된 희망 상태가 아니라 실제 시스템 등록 상태를 표시한다.
 
-## Data Flow
+## 데이터 흐름
 
-The normal flow is:
+정상 데이터 흐름은 다음과 같다.
 
-`frontmost app -> optional browser domain -> idle check -> activity identity -> interval persistence -> rule classification -> statistics -> UI`
+`활성 앱 → 선택적 브라우저 도메인 → 자리 비움 확인 → 활동 식별자 → 활동 구간 저장 → 규칙 분류 → 통계 → 화면`
 
-When the stable activity identity remains unchanged, the monitor extends the open interval. It closes the interval when the app or domain changes, tracking pauses, idle time begins, the system sleeps, the date boundary is crossed, or the app terminates. Wake and resume always start a new interval.
+활동 식별자가 바뀌지 않으면 열려 있는 현재 활동 구간을 연장한다. 앱이나 도메인이 변경되거나, 사용자가 추적을 일시정지하거나, 자리 비움이 시작되거나, 시스템이 잠자기에 들어가거나, 날짜가 바뀌거나, 앱이 종료될 때 현재 구간을 닫는다. 시스템이 깨어나거나 추적을 재개하면 항상 새 활동 구간을 시작한다.
 
-## Privacy and Permissions
+## 개인정보 보호와 권한
 
-- All data remains on the Mac; there is no analytics or network synchronization.
-- Safari and Chrome domain detection uses the minimum Apple Events automation permission required by macOS.
-- Active application and idle-time detection must avoid screen recording and Accessibility permission unless implementation validation proves an OS-version-specific requirement. If an extra permission becomes necessary, the implementation must stop and update this design before adding it.
-- Logs redact full URLs and contain no page titles or user-entered content.
-- Users can pause tracking and delete all stored activity from Settings. Destructive deletion requires confirmation.
+- 모든 데이터는 Mac 내부에만 보관하며 분석 정보 전송이나 네트워크 동기화는 사용하지 않는다.
+- Safari와 Chrome 도메인 감지에는 macOS에서 필요한 최소 Apple Events 자동화 권한만 사용한다.
+- 활성 앱과 자리 비움 감지는 화면 기록 권한과 손쉬운 사용 권한 없이 구현한다. 구현 중 특정 macOS 버전에서 추가 권한이 반드시 필요하다는 사실이 검증되면, 권한을 추가하기 전에 이 설계를 수정하고 다시 승인받는다.
+- 로그에는 전체 URL을 남기지 않으며 페이지 제목이나 사용자 입력을 포함하지 않는다.
+- 사용자는 추적을 일시정지하고 설정에서 저장된 모든 활동을 삭제할 수 있다. 전체 삭제 전에는 확인 절차를 거친다.
 
-## Failure Handling
+## 오류와 예외 처리
 
-- If browser automation is denied or temporarily fails, record the browser application without a domain and show a non-blocking status explanation.
-- If a browser is unsupported, use application-level tracking without repeatedly prompting.
-- If persistence fails temporarily, retain a small bounded in-memory queue and retry. On queue overflow, discard the oldest pending interval and surface a local diagnostic state rather than growing memory indefinitely.
-- On sleep, logout, termination, or tracking pause, close the current interval immediately.
-- Measure interval duration with a monotonic clock and use wall-clock timestamps only for calendar placement. Reject any interval whose persisted start and end cannot be reconciled after a system clock change.
-- A failure in one provider must not crash or stop the monitoring loop.
+- 브라우저 자동화 권한이 거부되거나 일시적으로 실패하면 도메인 없이 브라우저 앱만 기록하고, 화면에 작업을 방해하지 않는 상태 안내를 표시한다.
+- 지원하지 않는 브라우저는 반복적으로 권한을 요청하지 않고 앱 단위로 추적한다.
+- 저장이 일시적으로 실패하면 크기가 제한된 메모리 대기열에 활동 구간을 보관하고 재시도한다. 대기열이 가득 차면 가장 오래된 미저장 구간을 버리고 로컬 진단 상태를 표시해 메모리가 계속 증가하지 않게 한다.
+- 잠자기, 로그아웃, 앱 종료, 추적 일시정지 시 현재 활동 구간을 즉시 닫는다.
+- 구간 길이는 단조 증가 시계로 측정하고 실제 시각은 달력상의 위치를 정할 때만 사용한다. 시스템 시각 변경 후에도 저장된 시작·종료 시각을 일관되게 조정할 수 없는 구간은 폐기한다.
+- 하나의 정보 제공기에서 오류가 발생해도 활동 감시 반복 작업이 충돌하거나 중단되지 않게 한다.
 
-## Testing and Acceptance Criteria
+## 테스트와 인수 기준
 
-### Unit Tests
+### 단위 테스트
 
-- User, domain, app, bundled-default, and unknown-rule precedence.
-- Productivity scores with productive, unproductive, neutral, and empty inputs.
-- Five-minute idle cutoff using the last-input timestamp.
-- Interval splitting across local midnight and daylight-saving changes.
-- Domain normalization without retaining full URLs.
+- 사용자 규칙, 도메인 규칙, 앱 규칙, 기본 규칙, 규칙 없음의 우선순위
+- 생산적·비생산적·중립·빈 입력에 대한 생산성 점수
+- 마지막 입력 시각을 기준으로 한 5분 자리 비움 제외
+- 현지 자정과 일광 절약 시간 변경을 넘는 활동 구간 분할
+- 전체 URL을 보존하지 않는 도메인 정규화
 
-### Integration Tests
+### 통합 테스트
 
-- App and domain transitions close one interval and open exactly one successor.
-- Pausing, sleeping, waking, and resuming produce no overlapping intervals.
-- Editing a rule re-aggregates existing activity.
-- Persistence retry remains bounded and preserves interval ordering.
+- 앱이나 도메인이 변경될 때 기존 구간 하나를 닫고 후속 구간 하나만 생성하는지 확인
+- 일시정지, 잠자기, 깨우기, 재개 과정에서 활동 구간이 겹치지 않는지 확인
+- 규칙 변경 시 기존 활동 통계가 다시 집계되는지 확인
+- 저장 재시도 대기열의 크기가 제한되고 활동 구간 순서가 유지되는지 확인
 
-### Manual Acceptance
+### 수동 인수 테스트
 
-1. Launch at login and verify tracking starts without opening the detailed window.
-2. Use Codex, then YouTube in Safari and Chrome, and verify their default classifications and durations.
-3. Remain idle for more than five minutes and verify the idle tail is excluded.
-4. Deny browser automation access and verify the browser is still recorded at app level.
-5. Change YouTube's rule and verify today and week totals update immediately.
-6. Pause tracking and verify no activity is stored until resume.
+1. 로그인할 때 앱을 실행하고 상세 창을 열지 않아도 추적이 시작되는지 확인한다.
+2. Codex를 사용한 뒤 Safari와 Chrome에서 YouTube를 사용하고 기본 분류와 측정 시간이 올바른지 확인한다.
+3. 5분 이상 자리를 비운 뒤 자리 비움 구간이 사용 시간에서 제외되는지 확인한다.
+4. 브라우저 자동화 권한을 거부한 뒤에도 브라우저가 앱 단위로 기록되는지 확인한다.
+5. YouTube 분류를 변경하고 오늘 및 주간 합계가 즉시 바뀌는지 확인한다.
+6. 추적을 일시정지하고 재개할 때까지 어떤 활동도 저장되지 않는지 확인한다.
 
-During a 30-minute release-build run after a five-minute warm-up, the app must average less than 1% CPU, remain below 100 MB resident memory, and grow by less than 10 MB. The implementation plan must provide the repeatable measurement command or procedure used on the development Mac.
+릴리스 빌드를 5분간 예열한 뒤 30분 동안 실행했을 때 평균 CPU 사용률은 1% 미만, 상주 메모리는 100MB 미만이어야 하며 메모리 증가량은 10MB 미만이어야 한다. 구현 계획에는 개발용 Mac에서 이를 반복 측정할 수 있는 명령이나 절차를 포함한다.
 
-## Scope Boundaries
+## 첫 버전에서 제외하는 기능
 
-The first version does not include Windows support, iCloud or server sync, accounts, team reporting, notifications, website blocking, focus sessions, page-title analysis, AI classification, or browsers beyond Safari and Chrome. These can be considered only after real usage validates the core tracker.
+Windows 지원, iCloud 또는 서버 동기화, 사용자 계정, 팀 보고서, 알림, 웹사이트 차단, 집중 세션, 페이지 제목 분석, AI 자동 분류, Safari와 Chrome 이외의 브라우저 지원은 첫 버전에 포함하지 않는다. 실제 사용으로 핵심 추적 기능의 가치를 검증한 뒤에만 추가를 검토한다.
