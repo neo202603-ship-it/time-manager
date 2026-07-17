@@ -289,7 +289,7 @@ public actor AppSessionLifecycle {
 
 `AppSessionLifecycle` owns the current session ID and serializes start/finish calls. `start` invokes the store once, fetches newest-first records, then synchronizes completed records to JSONL. `finish` is idempotent: after the first finish it only refreshes and returns the snapshot. On log failure, preserve SQLite data and set `logWriteFailed`. On store failure, return `persistenceRestricted = true` with empty records and no warning.
 
-Implement `JSONLSessionDiagnosticLogWriter` as an actor. Encode each completed record with `JSONEncoder` using ISO-8601 dates, join with newline plus a trailing newline, create the parent directory with user-only defaults, write to a sibling temporary file using `.atomic`, then replace the target. Empty completed history writes an empty file. Do not encode any field outside `AppSessionRecord`.
+Implement `JSONLSessionDiagnosticLogWriter` as an actor. Map each completed record to a private log DTO containing only `id`, `startedAt`, `endedAt`, `terminationReason`, `appVersion`, and `buildVersion`; `diagnosticAcknowledged` remains SQLite-only. Encode with `JSONEncoder` using ISO-8601 dates, join with newline plus a trailing newline, create the parent directory with user-only defaults, write to a sibling temporary file using `.atomic`, then replace the target. Empty completed history writes an empty file.
 
 - [ ] **Step 4: Run focused tests and verify GREEN**
 
@@ -535,7 +535,7 @@ Extend privacy coverage to create a completed session, synchronize JSONL, and as
 ```swift
 let allowedKeys: Set<String> = [
     "id", "startedAt", "endedAt", "terminationReason",
-    "appVersion", "buildVersion", "diagnosticAcknowledged"
+    "appVersion", "buildVersion"
 ]
 XCTAssertEqual(Set(decoded.keys), allowedKeys)
 ```
@@ -550,7 +550,7 @@ Expected: fail if JSON keys or privacy filtering do not match; otherwise pass as
 
 - [ ] **Step 3: Fix only contract mismatches and update README**
 
-If the test failed, adjust the JSONL encoding DTO so it emits only the seven allowed keys. Add a README section documenting:
+If the test failed, adjust the JSONL encoding DTO so it emits only the six allowed keys. Add a README section documenting:
 
 - The in-app abnormal termination banner and settings history.
 - The local path `~/Library/Application Support/TimeManager/diagnostics/session-termination.jsonl`.
