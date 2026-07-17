@@ -1,0 +1,169 @@
+import XCTest
+@testable import TimeManagerCore
+
+final class ActivitySessionTests: XCTestCase {
+    let codex = ActivityIdentity(
+        appBundleID: "com.openai.codex",
+        appName: "Codex",
+        domain: nil
+    )
+    let youtube = ActivityIdentity(
+        appBundleID: "com.apple.Safari",
+        appName: "Safari",
+        domain: "youtube.com"
+    )
+
+    func testIdentityChangeClosesExactlyOneInterval() {
+        var machine = ActivitySessionMachine(idleThreshold: 300)
+        XCTAssertTrue(
+            machine.handle(
+                .observed(codex, lastInputAgo: 0),
+                at: 0,
+                wallTime: .init(timeIntervalSince1970: 1_000)
+            ).isEmpty
+        )
+
+        let closed = machine.handle(
+            .observed(youtube, lastInputAgo: 0),
+            at: 10,
+            wallTime: .init(timeIntervalSince1970: 1_010)
+        )
+
+        XCTAssertEqual(closed.count, 1)
+        XCTAssertEqual(closed[0].identity, codex)
+        XCTAssertEqual(closed[0].start, .init(timeIntervalSince1970: 1_000))
+        XCTAssertEqual(closed[0].end, .init(timeIntervalSince1970: 1_010))
+    }
+
+    func testIdleClosesAtLastInputAndResumeStartsFresh() {
+        var machine = ActivitySessionMachine(idleThreshold: 300)
+        _ = machine.handle(
+            .observed(codex, lastInputAgo: 0),
+            at: 0,
+            wallTime: .init(timeIntervalSince1970: 2_000)
+        )
+
+        let closed = machine.handle(
+            .observed(codex, lastInputAgo: 305),
+            at: 305,
+            wallTime: .init(timeIntervalSince1970: 2_305)
+        )
+
+        XCTAssertEqual(closed.count, 1)
+        XCTAssertEqual(closed[0].start, .init(timeIntervalSince1970: 2_000))
+        XCTAssertEqual(closed[0].end, .init(timeIntervalSince1970: 2_000))
+        XCTAssertEqual(closed[0].duration, 0, accuracy: 0.001)
+        XCTAssertTrue(
+            machine.handle(
+                .observed(codex, lastInputAgo: 0),
+                at: 306,
+                wallTime: .init(timeIntervalSince1970: 2_306)
+            ).isEmpty
+        )
+
+        let resumed = machine.handle(
+            .terminate,
+            at: 307,
+            wallTime: .init(timeIntervalSince1970: 2_307)
+        )
+        XCTAssertEqual(resumed.count, 1)
+        XCTAssertEqual(resumed[0].start, .init(timeIntervalSince1970: 2_306))
+    }
+
+    func testRepeatedObservationOfSameIdentityDoesNotSplitInterval() {
+        var machine = ActivitySessionMachine(idleThreshold: 300)
+        _ = machine.handle(
+            .observed(codex, lastInputAgo: 0),
+            at: 0,
+            wallTime: .init(timeIntervalSince1970: 3_000)
+        )
+
+        XCTAssertTrue(
+            machine.handle(
+                .observed(codex, lastInputAgo: 1),
+                at: 10,
+                wallTime: .init(timeIntervalSince1970: 3_010)
+            ).isEmpty
+        )
+
+        let closed = machine.handle(
+            .pause,
+            at: 20,
+            wallTime: .init(timeIntervalSince1970: 3_020)
+        )
+        XCTAssertEqual(closed.count, 1)
+        XCTAssertEqual(closed[0].start, .init(timeIntervalSince1970: 3_000))
+        XCTAssertEqual(closed[0].end, .init(timeIntervalSince1970: 3_020))
+    }
+
+    func testIdentityChangeMeasuresDurationWithMonotonicTime() {
+        var machine = ActivitySessionMachine(idleThreshold: 300)
+        _ = machine.handle(
+            .observed(codex, lastInputAgo: 0),
+            at: 50,
+            wallTime: .init(timeIntervalSince1970: 3_500)
+        )
+
+        let closed = machine.handle(
+            .observed(youtube, lastInputAgo: 0),
+            at: 60,
+            wallTime: .init(timeIntervalSince1970: 7_000)
+        )
+
+        XCTAssertEqual(closed.count, 1)
+        XCTAssertEqual(closed[0].end, .init(timeIntervalSince1970: 3_510))
+        XCTAssertEqual(closed[0].duration, 10, accuracy: 0.001)
+    }
+
+    func testPauseSleepAndTerminateCloseAndClearOpenInterval() {
+        for event in [ActivitySessionEvent.pause, .sleep, .terminate] {
+            var machine = ActivitySessionMachine(idleThreshold: 300)
+            _ = machine.handle(
+                .observed(codex, lastInputAgo: 0),
+                at: 0,
+                wallTime: .init(timeIntervalSince1970: 4_000)
+            )
+
+            let closed = machine.handle(
+                event,
+                at: 5,
+                wallTime: .init(timeIntervalSince1970: 4_005)
+            )
+            XCTAssertEqual(closed.count, 1)
+            XCTAssertEqual(closed[0].identity, codex)
+            XCTAssertEqual(closed[0].end, .init(timeIntervalSince1970: 4_005))
+            XCTAssertTrue(
+                machine.handle(
+                    event,
+                    at: 6,
+                    wallTime: .init(timeIntervalSince1970: 4_006)
+                ).isEmpty
+            )
+        }
+    }
+
+    func testDayBoundaryClosesAndImmediatelyReopensSameIdentityWithoutOverlap() {
+        var machine = ActivitySessionMachine(idleThreshold: 300)
+        _ = machine.handle(
+            .observed(codex, lastInputAgo: 0),
+            at: 0,
+            wallTime: .init(timeIntervalSince1970: 5_000)
+        )
+
+        let boundary = Date(timeIntervalSince1970: 5_100)
+        let first = machine.handle(.dayBoundary, at: 25, wallTime: boundary)
+        XCTAssertEqual(first.count, 1)
+        XCTAssertEqual(first[0].identity, codex)
+        XCTAssertEqual(first[0].end, boundary)
+
+        let successor = machine.handle(
+            .terminate,
+            at: 35,
+            wallTime: .init(timeIntervalSince1970: 5_110)
+        )
+        XCTAssertEqual(successor.count, 1)
+        XCTAssertEqual(successor[0].identity, codex)
+        XCTAssertEqual(successor[0].start, boundary)
+        XCTAssertEqual(first[0].end, successor[0].start)
+    }
+}
