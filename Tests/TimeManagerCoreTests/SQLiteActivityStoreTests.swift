@@ -139,6 +139,31 @@ final class SQLiteActivityStoreTests: XCTestCase {
         XCTAssertEqual(insertedIntervals, intervals)
     }
 
+    func testCancellingFlushReturnsWhileWriterRetryRemainsBlocked() async {
+        let store = ControlledActivityStore(failing: true)
+        let sleeper = ControlledSleeper()
+        let writer = RetryingActivityWriter(store: store, sleep: sleeper.sleep)
+        let completion = AsyncFlag()
+        await writer.enqueue(makeInterval(index: 1))
+        await sleeper.waitUntilSleeping()
+
+        let flush = Task {
+            await writer.flush()
+            await completion.set()
+        }
+        flush.cancel()
+        for _ in 0..<1_000 {
+            if await completion.value { break }
+            await Task.yield()
+        }
+
+        let completedWhileBlocked = await completion.value
+        XCTAssertTrue(completedWhileBlocked)
+        await store.setFailing(false)
+        await sleeper.resume()
+        await flush.value
+    }
+
     private func makeInterval(index: Int) -> ActivityInterval {
         ActivityInterval(
             id: UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", index + 1))!,
@@ -247,4 +272,9 @@ private actor SuspendingFirstInsertStore: ActivityStoring {
     func rules() throws -> [Rule] { [] }
     func upsert(_ rule: Rule) throws {}
     func deleteAllActivity() throws {}
+}
+
+private actor AsyncFlag {
+    private(set) var value = false
+    func set() { value = true }
 }

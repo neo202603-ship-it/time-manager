@@ -16,6 +16,8 @@ public actor RetryingActivityWriter: ActivityIntervalWriting {
     private let capacity: Int
     private var queue: [ActivityInterval] = []
     private var worker: Task<Void, Never>?
+    private var flushWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var cancelledFlushes: Set<UUID> = []
 
     public private(set) var droppedIntervalCount = 0
 
@@ -40,8 +42,18 @@ public actor RetryingActivityWriter: ActivityIntervalWriting {
     }
 
     public func flush() async {
-        while let worker {
-            await worker.value
+        guard worker != nil else { return }
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if worker == nil || cancelledFlushes.remove(id) != nil {
+                    continuation.resume()
+                } else {
+                    flushWaiters[id] = continuation
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelFlush(id) }
         }
     }
 
@@ -57,6 +69,9 @@ public actor RetryingActivityWriter: ActivityIntervalWriting {
             }
         }
         worker = nil
+        let waiters = Array(flushWaiters.values)
+        flushWaiters.removeAll()
+        waiters.forEach { $0.resume() }
     }
 
     private func trimQueueToCapacity() {
@@ -65,4 +80,13 @@ public actor RetryingActivityWriter: ActivityIntervalWriting {
             droppedIntervalCount += 1
         }
     }
+
+    private func cancelFlush(_ id: UUID) {
+        if let continuation = flushWaiters.removeValue(forKey: id) {
+            continuation.resume()
+        } else {
+            cancelledFlushes.insert(id)
+        }
+    }
+
 }

@@ -37,17 +37,45 @@ final class LifecycleCoordinationTests: XCTestCase {
         XCTAssertTrue(completed)
     }
 
-    func testReplacingGenerationRejectsStaleMidnightTask() async {
-        let gate = GenerationGate()
-        let recorder = GenerationRecorder()
-        let stale = gate.begin()
-        let current = gate.begin()
+    func testBlockedRefreshDoesNotDelayOrderedStateAndShutdownCancelsIt() async {
+        let states = StateRecorder<Int>()
+        let refresh = SuspendedSideEffect()
+        let lifecycle = AppLifecycleCoordinator<Int> { state in
+            await states.record(state)
+        }
 
-        if gate.isCurrent(stale) { await recorder.record("stale") }
-        if gate.isCurrent(current) { await recorder.record("current") }
+        lifecycle.requestRefresh { await refresh.suspendThenRun() }
+        await refresh.waitUntilSuspended()
+        lifecycle.sendState(1)
+        lifecycle.sendState(2)
+        await states.waitUntilCount(2)
 
-        let values = await recorder.values
-        XCTAssertEqual(values, ["current"])
+        let appliedBeforeShutdown = await states.values
+        XCTAssertEqual(appliedBeforeShutdown, [1, 2])
+
+        await lifecycle.shutdown()
+
+        let refreshCompleted = await refresh.completed
+        let refreshSideEffects = await refresh.sideEffectCount
+        XCTAssertTrue(refreshCompleted)
+        XCTAssertEqual(refreshSideEffects, 0)
+    }
+
+    func testReplacingMidnightTaskCancelsAndAwaitsSuspendedStaleSideEffect() async {
+        let lifecycle = AppLifecycleCoordinator<Int> { _ in }
+        let stale = SuspendedSideEffect()
+        let replacement = SuspendedSideEffect()
+        await lifecycle.replaceMidnightTask { await stale.suspendThenRun() }
+        await stale.waitUntilSuspended()
+
+        await lifecycle.replaceMidnightTask { await replacement.suspendThenRun() }
+        await replacement.waitUntilSuspended()
+
+        let staleCompleted = await stale.completed
+        let staleSideEffects = await stale.sideEffectCount
+        XCTAssertTrue(staleCompleted)
+        XCTAssertEqual(staleSideEffects, 0)
+        await lifecycle.shutdown()
     }
 }
 
@@ -116,7 +144,41 @@ private actor CancellationProbe {
     }
 }
 
-private actor GenerationRecorder {
-    private(set) var values: [String] = []
-    func record(_ value: String) { values.append(value) }
+private actor StateRecorder<Value: Sendable> {
+    private(set) var values: [Value] = []
+
+    func record(_ value: Value) { values.append(value) }
+
+    func waitUntilCount(_ count: Int) async {
+        while values.count < count { await Task.yield() }
+    }
+}
+
+private actor SuspendedSideEffect {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var suspended = false
+    private(set) var completed = false
+    private(set) var sideEffectCount = 0
+
+    func suspendThenRun() async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation {
+                continuation = $0
+                suspended = true
+            }
+        } onCancel: {
+            Task { await self.release() }
+        }
+        if !Task.isCancelled { sideEffectCount += 1 }
+        completed = true
+    }
+
+    func waitUntilSuspended() async {
+        while !suspended { await Task.yield() }
+    }
+
+    func release() {
+        continuation?.resume()
+        continuation = nil
+    }
 }

@@ -12,17 +12,13 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var browserPermissionLimited = false
 
     private let monitor: ActivityMonitor
-    private let writer: RetryingActivityWriter
-    private let store: any ActivityStoring
-    private let statistics: StatisticsService
+    private let statisticsLoader: StatisticsLoader
     private let calendar: Calendar
-    private let refreshCoordinator = SerializedRefreshCoordinator()
-    private let latestState = LatestMonitorState()
-    private let midnightGeneration = GenerationGate()
+    private var lifecycle: AppLifecycleCoordinator<ActivityMonitorState>?
 
     private var observerTokens: [ObserverRegistration] = []
     private var startupTask: Task<Void, Never>?
-    private var midnightTask: Task<Void, Never>?
+    private var shutdownTask: Task<Void, Never>?
 
     public static var live: AppModel {
         get throws {
@@ -62,26 +58,33 @@ public final class AppModel: ObservableObject {
         calendar: Calendar
     ) {
         self.monitor = monitor
-        self.writer = writer
-        self.store = store
-        self.statistics = statistics
         self.calendar = calendar
+        statisticsLoader = StatisticsLoader(
+            writer: writer,
+            store: store,
+            statistics: statistics,
+            calendar: calendar
+        )
         today = Self.emptySummary(for: calendar.startOfDay(for: Date()))
+        lifecycle = AppLifecycleCoordinator { [weak self] state in
+            await self?.apply(state)
+        }
         installLifecycleObservers()
     }
 
     deinit {
         startupTask?.cancel()
-        midnightTask?.cancel()
-        midnightGeneration.invalidate()
         for observer in observerTokens {
             observer.center.removeObserver(observer.token)
         }
         let monitor = monitor
-        let refreshCoordinator = refreshCoordinator
+        let lifecycle = lifecycle
         Task {
-            await refreshCoordinator.cancelAndWait()
-            await monitor.stop()
+            await monitor.setStateHandler(nil)
+            await lifecycle?.shutdown()
+            let stop = Task { await monitor.stop() }
+            stop.cancel()
+            await stop.value
         }
     }
 
@@ -97,51 +100,50 @@ public final class AppModel: ObservableObject {
     }
 
     public func refreshStatistics(now: Date = Date()) async {
-        enqueueStatisticsRefresh(now: now)
-        await refreshCoordinator.waitUntilIdle()
+        requestStatisticsRefresh(now: now)
+        await lifecycle?.waitForRefreshes()
     }
 
-    private func performStatisticsRefresh(now: Date) async {
-        do {
-            await writer.flush()
-            let dayStart = calendar.startOfDay(for: now)
-            guard let rangeStart = calendar.date(byAdding: .day, value: -6, to: dayStart),
-                  let rangeEnd = calendar.date(byAdding: .day, value: 1, to: dayStart)
-            else { return }
-
-            async let intervals = store.intervals(from: rangeStart, to: rangeEnd)
-            async let rules = store.rules()
-            let (loadedIntervals, loadedRules) = try await (intervals, rules)
-            today = statistics.today(now: now, intervals: loadedIntervals, rules: loadedRules)
-            week = statistics.week(endingAt: now, intervals: loadedIntervals, rules: loadedRules)
-        } catch {
-            // Statistics are best-effort; tracking continues and no activity data is logged.
+    public func shutdown() async {
+        if let shutdownTask {
+            await shutdownTask.value
+            return
         }
+
+        removeLifecycleObservers()
+        startupTask?.cancel()
+        let startupTask = startupTask
+        let lifecycle = lifecycle
+        let monitor = monitor
+        let task = Task {
+            await startupTask?.value
+            await monitor.setStateHandler(nil)
+            await lifecycle?.shutdown()
+            let stop = Task { await monitor.stop() }
+            stop.cancel()
+            await stop.value
+        }
+        shutdownTask = task
+        await task.value
     }
 
     private func start() {
-        let refreshCoordinator = refreshCoordinator
-        let latestState = latestState
-        startupTask = Task { [weak self, monitor] in
-            await monitor.setStateHandler { [weak self, refreshCoordinator, latestState] state in
-                latestState.set(state)
-                refreshCoordinator.request { [weak self, latestState] in
-                    guard let self else { return }
-                    await self.apply(latestState.value)
-                    await self.performStatisticsRefresh(now: Date())
-                }
+        guard let lifecycle else { return }
+        startupTask = Task { [weak self, monitor, lifecycle] in
+            await monitor.setStateHandler { [lifecycle] state in
+                lifecycle.sendState(state)
             }
             await monitor.start()
+            await self?.scheduleMidnightBoundaries()
         }
-        scheduleMidnightBoundaries()
     }
 
-    private func enqueueStatisticsRefresh(now: Date) {
-        let latestState = latestState
-        refreshCoordinator.request { [weak self, latestState] in
-            guard let self else { return }
-            await self.apply(latestState.value)
-            await self.performStatisticsRefresh(now: now)
+    private func requestStatisticsRefresh(now: Date) {
+        guard let lifecycle else { return }
+        let loader = statisticsLoader
+        lifecycle.requestRefresh { [weak self, loader] in
+            guard let snapshot = await loader.load(now: now), !Task.isCancelled else { return }
+            await self?.apply(snapshot)
         }
     }
 
@@ -149,6 +151,11 @@ public final class AppModel: ObservableObject {
         isTracking = state.isTracking
         currentActivity = state.currentActivity
         browserPermissionLimited = state.browserPermissionLimited
+    }
+
+    private func apply(_ snapshot: StatisticsSnapshot) {
+        today = snapshot.today
+        week = snapshot.week
     }
 
     private func installLifecycleObservers() {
@@ -169,7 +176,7 @@ public final class AppModel: ObservableObject {
         ) { [weak self, monitor] _ in
             Task { @MainActor [weak self] in
                 await monitor.handleWake()
-                self?.scheduleMidnightBoundaries()
+                await self?.scheduleMidnightBoundaries()
             }
         }
         observerTokens.append(ObserverRegistration(center: workspaceCenter, token: wakeToken))
@@ -179,11 +186,12 @@ public final class AppModel: ObservableObject {
             forName: NSApplication.willTerminateNotification,
             object: nil,
             queue: .main
-        ) { [monitor, refreshCoordinator] _ in
+        ) { [monitor, lifecycle] _ in
             let stopped = DispatchSemaphore(value: 0)
             Task.detached {
+                await monitor.setStateHandler(nil)
+                await lifecycle?.shutdown()
                 await monitor.stop()
-                await refreshCoordinator.cancelAndWait()
                 stopped.signal()
             }
             _ = stopped.wait(timeout: .now() + 5)
@@ -191,10 +199,9 @@ public final class AppModel: ObservableObject {
         observerTokens.append(ObserverRegistration(center: applicationCenter, token: terminateToken))
     }
 
-    private func scheduleMidnightBoundaries() {
-        let generation = midnightGeneration.begin()
-        midnightTask?.cancel()
-        midnightTask = Task { [weak self, monitor, calendar, midnightGeneration] in
+    private func scheduleMidnightBoundaries() async {
+        guard let lifecycle else { return }
+        await lifecycle.replaceMidnightTask { [weak self, monitor, calendar] in
             while !Task.isCancelled {
                 let now = Date()
                 guard let midnight = calendar.nextDate(
@@ -208,11 +215,19 @@ public final class AppModel: ObservableObject {
                 } catch {
                     return
                 }
-                guard !Task.isCancelled, midnightGeneration.isCurrent(generation) else { return }
+                guard !Task.isCancelled else { return }
                 await monitor.handleDayBoundary(at: midnight)
-                guard midnightGeneration.isCurrent(generation) else { return }
-                await self?.refreshStatistics(now: midnight)
+                guard !Task.isCancelled else { return }
+                await self?.requestStatisticsRefresh(now: midnight)
             }
+        }
+    }
+
+    private func removeLifecycleObservers() {
+        let observers = observerTokens
+        observerTokens.removeAll()
+        for observer in observers {
+            observer.center.removeObserver(observer.token)
         }
     }
 
@@ -256,17 +271,37 @@ private struct ObserverRegistration: @unchecked Sendable {
     let token: NSObjectProtocol
 }
 
-private final class LatestMonitorState: @unchecked Sendable {
-    private let lock = NSLock()
-    private var state = ActivityMonitorState(
-        isTracking: false,
-        currentActivity: nil,
-        browserPermissionLimited: false
-    )
+private struct StatisticsSnapshot: Sendable {
+    let today: DailySummary
+    let week: [DailySummary]
+}
 
-    var value: ActivityMonitorState { lock.withLock { state } }
+private struct StatisticsLoader: Sendable {
+    let writer: RetryingActivityWriter
+    let store: any ActivityStoring
+    let statistics: StatisticsService
+    let calendar: Calendar
 
-    func set(_ state: ActivityMonitorState) {
-        lock.withLock { self.state = state }
+    func load(now: Date) async -> StatisticsSnapshot? {
+        guard !Task.isCancelled else { return nil }
+        await writer.flush()
+        guard !Task.isCancelled else { return nil }
+        let dayStart = calendar.startOfDay(for: now)
+        guard let rangeStart = calendar.date(byAdding: .day, value: -6, to: dayStart),
+              let rangeEnd = calendar.date(byAdding: .day, value: 1, to: dayStart)
+        else { return nil }
+
+        do {
+            async let intervals = store.intervals(from: rangeStart, to: rangeEnd)
+            async let rules = store.rules()
+            let (loadedIntervals, loadedRules) = try await (intervals, rules)
+            guard !Task.isCancelled else { return nil }
+            return StatisticsSnapshot(
+                today: statistics.today(now: now, intervals: loadedIntervals, rules: loadedRules),
+                week: statistics.week(endingAt: now, intervals: loadedIntervals, rules: loadedRules)
+            )
+        } catch {
+            return nil
+        }
     }
 }

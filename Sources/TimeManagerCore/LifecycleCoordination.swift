@@ -58,28 +58,130 @@ public final class SerializedRefreshCoordinator: @unchecked Sendable {
     }
 }
 
-public struct GenerationToken: Equatable, Sendable {
-    fileprivate let value: UInt64
+public final class AppLifecycleCoordinator<State: Sendable>: @unchecked Sendable {
+    public typealias StateHandler = @Sendable (State) async -> Void
+
+    private let stateRelay: OrderedStateRelay<State>
+    private let refresh = SerializedRefreshCoordinator()
+    private let midnight = ReplacingTaskCoordinator()
+
+    public init(stateHandler: @escaping StateHandler) {
+        stateRelay = OrderedStateRelay(handler: stateHandler)
+    }
+
+    public func sendState(_ state: State) {
+        stateRelay.send(state)
+    }
+
+    public func requestRefresh(_ operation: @escaping SerializedRefreshCoordinator.Operation) {
+        refresh.request(operation)
+    }
+
+    public func waitForRefreshes() async {
+        await refresh.waitUntilIdle()
+    }
+
+    public func replaceMidnightTask(
+        _ operation: @escaping @Sendable () async -> Void
+    ) async {
+        await midnight.replace(with: operation)
+    }
+
+    public func shutdown() async {
+        await midnight.cancelAndWait()
+        await refresh.cancelAndWait()
+        await stateRelay.cancelAndWait()
+    }
 }
 
-public final class GenerationGate: @unchecked Sendable {
+private final class OrderedStateRelay<State: Sendable>: @unchecked Sendable {
+    typealias Handler = @Sendable (State) async -> Void
+
     private let lock = NSLock()
-    private var generation: UInt64 = 0
+    private let handler: Handler
+    private var queue: [State] = []
+    private var worker: Task<Void, Never>?
+    private var stopped = false
 
-    public init() {}
+    init(handler: @escaping Handler) {
+        self.handler = handler
+    }
 
-    public func begin() -> GenerationToken {
+    func send(_ state: State) {
         lock.withLock {
-            generation &+= 1
-            return GenerationToken(value: generation)
+            guard !stopped else { return }
+            queue.append(state)
+            guard worker == nil else { return }
+            worker = Task { [weak self] in await self?.drain() }
         }
     }
 
-    public func isCurrent(_ token: GenerationToken) -> Bool {
-        lock.withLock { token.value == generation }
+    func cancelAndWait() async {
+        let task = lock.withLock { () -> Task<Void, Never>? in
+            stopped = true
+            queue.removeAll()
+            worker?.cancel()
+            return worker
+        }
+        await task?.value
     }
 
-    public func invalidate() {
-        lock.withLock { generation &+= 1 }
+    private func drain() async {
+        while !Task.isCancelled, let state = nextState() {
+            await handler(state)
+        }
+        if Task.isCancelled {
+            lock.withLock {
+                queue.removeAll()
+                worker = nil
+            }
+        }
+    }
+
+    private func nextState() -> State? {
+        lock.withLock {
+            guard !stopped, !queue.isEmpty else {
+                worker = nil
+                return nil
+            }
+            return queue.removeFirst()
+        }
+    }
+}
+
+private final class ReplacingTaskCoordinator: @unchecked Sendable {
+    typealias Operation = @Sendable () async -> Void
+
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var current: Task<Void, Never>?
+    private var stopped = false
+
+    func replace(with operation: @escaping Operation) async {
+        let request = lock.withLock { () -> (UInt64, Task<Void, Never>?)? in
+            guard !stopped else { return nil }
+            generation &+= 1
+            current?.cancel()
+            return (generation, current)
+        }
+        guard let (requestedGeneration, previous) = request else { return }
+        await previous?.value
+        guard !Task.isCancelled else { return }
+
+        lock.withLock {
+            guard !stopped, generation == requestedGeneration else { return }
+            current = Task(operation: operation)
+        }
+    }
+
+    func cancelAndWait() async {
+        let task = lock.withLock { () -> Task<Void, Never>? in
+            stopped = true
+            generation &+= 1
+            current?.cancel()
+            return current
+        }
+        await task?.value
+        lock.withLock { current = nil }
     }
 }
