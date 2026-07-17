@@ -202,6 +202,17 @@ public actor SQLiteActivityStore: ActivityStoring {
         }
     }
 
+    public func deleteRule(scope: RuleScope, value: String) throws {
+        try withStatement(
+            "DELETE FROM classification_rules WHERE scope = ? AND value = ?;",
+            operation: "delete rule"
+        ) { statement in
+            try bind(scope.rawValue, at: 1, to: statement, operation: "bind rule scope")
+            try bind(value, at: 2, to: statement, operation: "bind rule value")
+            try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "delete rule")
+        }
+    }
+
     public func deleteAllActivity() throws {
         try withStatement("DELETE FROM activity_intervals;", operation: "delete activities") { statement in
             try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "delete activities")

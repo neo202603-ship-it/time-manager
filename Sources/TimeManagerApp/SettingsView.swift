@@ -1,0 +1,69 @@
+import ServiceManagement
+import SwiftUI
+
+struct SettingsView: View {
+    @ObservedObject var model: AppModel
+    @State private var confirmsDeletion = false
+
+    var body: some View {
+        Form {
+            Section("일반") {
+                LabeledContent("로그인 시 실행") {
+                    Label(loginItemStatus, systemImage: loginItemSymbol)
+                }
+                Text("로그인 항목 변경 기능은 다음 설정 단계에서 제공됩니다.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("추적") {
+                LabeledContent("활동 추적") {
+                    Label(model.isTracking ? "추적 중" : "일시정지", systemImage: model.isTracking ? "record.circle.fill" : "pause.circle.fill")
+                }
+                if model.browserPermissionLimited {
+                    Label("브라우저 주소 접근 권한이 제한되어 도메인 대신 앱 단위로 기록합니다.", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .accessibilityLabel("브라우저 권한 제한. 도메인 대신 앱 단위로 기록합니다.")
+                } else {
+                    Label("브라우저 도메인 추적 사용 가능", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                }
+            }
+
+            Section("데이터") {
+                Button("전체 활동 기록 삭제", role: .destructive) { confirmsDeletion = true }
+                Text("분류 규칙은 유지하고 활동 기록만 삭제합니다.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let error = model.operationErrorMessage {
+                    Text(error).foregroundStyle(.red).accessibilityLabel("오류: \(error)")
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .padding(16)
+        .frame(width: 520, height: 390)
+        .confirmationDialog("전체 활동 기록을 삭제할까요?", isPresented: $confirmsDeletion) {
+            Button("전체 기록 삭제", role: .destructive) {
+                Task { await model.deleteAllActivity() }
+            }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text("삭제한 활동 기록은 복구할 수 없습니다. 분류 규칙은 유지됩니다.")
+        }
+    }
+
+    private var loginItemStatus: String {
+        switch SMAppService.mainApp.status {
+        case .enabled: "켜짐"
+        case .requiresApproval: "승인 필요"
+        case .notFound: "사용할 수 없음"
+        case .notRegistered: "꺼짐"
+        @unknown default: "확인할 수 없음"
+        }
+    }
+
+    private var loginItemSymbol: String {
+        SMAppService.mainApp.status == .enabled ? "checkmark.circle.fill" : "circle"
+    }
+}

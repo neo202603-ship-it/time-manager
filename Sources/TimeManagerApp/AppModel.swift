@@ -9,10 +9,15 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var currentActivity: ActivityIdentity?
     @Published public private(set) var today: DailySummary
     @Published public private(set) var week: [DailySummary] = []
+    @Published public private(set) var rules: [Rule] = []
     @Published public private(set) var browserPermissionLimited = false
+    @Published public private(set) var operationErrorMessage: String?
 
     private let monitor: ActivityMonitor
     private let loadStatistics: @Sendable (Date) async -> AppStatisticsSnapshot?
+    private let upsertRule: @Sendable (Rule) async throws -> Void
+    private let deleteRule: @Sendable (RuleScope, String) async throws -> Void
+    private let deleteAllStoredActivity: @Sendable () async throws -> Void
     private let calendar: Calendar
     private var lifecycle: AppLifecycleCoordinator<ActivityMonitorState>?
 
@@ -67,6 +72,9 @@ public final class AppModel: ObservableObject {
             monitor: monitor,
             calendar: calendar,
             loadStatistics: { await loader.load(now: $0) },
+            upsertRule: { try await store.upsert($0) },
+            deleteRule: { try await store.deleteRule(scope: $0, value: $1) },
+            deleteAllActivity: { try await store.deleteAllActivity() },
             installsLifecycleObservers: true
         )
     }
@@ -75,11 +83,17 @@ public final class AppModel: ObservableObject {
         monitor: ActivityMonitor,
         calendar: Calendar,
         loadStatistics: @escaping @Sendable (Date) async -> AppStatisticsSnapshot?,
+        upsertRule: @escaping @Sendable (Rule) async throws -> Void = { _ in },
+        deleteRule: @escaping @Sendable (RuleScope, String) async throws -> Void = { _, _ in },
+        deleteAllActivity: @escaping @Sendable () async throws -> Void = {},
         installsLifecycleObservers: Bool
     ) {
         self.monitor = monitor
         self.calendar = calendar
         self.loadStatistics = loadStatistics
+        self.upsertRule = upsertRule
+        self.deleteRule = deleteRule
+        self.deleteAllStoredActivity = deleteAllActivity
         today = Self.emptySummary(for: calendar.startOfDay(for: Date()))
         lifecycle = AppLifecycleCoordinator { [weak self] state in
             await self?.apply(state)
@@ -112,6 +126,45 @@ public final class AppModel: ObservableObject {
 
     public func resume() {
         Task { [monitor] in await monitor.resume() }
+    }
+
+    @discardableResult
+    public func saveRule(_ rule: Rule) async -> Bool {
+        do {
+            try await upsertRule(rule)
+            operationErrorMessage = nil
+            await refreshStatistics()
+            return true
+        } catch {
+            operationErrorMessage = "규칙을 저장하지 못했습니다."
+            return false
+        }
+    }
+
+    @discardableResult
+    public func removeRule(scope: RuleScope, value: String) async -> Bool {
+        do {
+            try await deleteRule(scope, value)
+            operationErrorMessage = nil
+            await refreshStatistics()
+            return true
+        } catch {
+            operationErrorMessage = "규칙을 삭제하지 못했습니다."
+            return false
+        }
+    }
+
+    @discardableResult
+    public func deleteAllActivity() async -> Bool {
+        do {
+            try await deleteAllStoredActivity()
+            operationErrorMessage = nil
+            await refreshStatistics()
+            return true
+        } catch {
+            operationErrorMessage = "기록을 삭제하지 못했습니다."
+            return false
+        }
     }
 
     public func refreshStatistics(now: Date = Date()) async {
@@ -175,6 +228,7 @@ public final class AppModel: ObservableObject {
     private func apply(_ snapshot: AppStatisticsSnapshot) {
         today = snapshot.today
         week = snapshot.week
+        rules = snapshot.rules
     }
 
     private func installLifecycleObservers() {
@@ -293,6 +347,13 @@ private struct ObserverRegistration: @unchecked Sendable {
 struct AppStatisticsSnapshot: Sendable {
     let today: DailySummary
     let week: [DailySummary]
+    let rules: [Rule]
+
+    init(today: DailySummary, week: [DailySummary], rules: [Rule] = []) {
+        self.today = today
+        self.week = week
+        self.rules = rules
+    }
 }
 
 private struct StatisticsLoader: Sendable {
@@ -317,7 +378,8 @@ private struct StatisticsLoader: Sendable {
             guard !Task.isCancelled else { return nil }
             return AppStatisticsSnapshot(
                 today: statistics.today(now: now, intervals: loadedIntervals, rules: loadedRules),
-                week: statistics.week(endingAt: now, intervals: loadedIntervals, rules: loadedRules)
+                week: statistics.week(endingAt: now, intervals: loadedIntervals, rules: loadedRules),
+                rules: loadedRules
             )
         } catch {
             return nil

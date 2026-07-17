@@ -45,6 +45,17 @@ final class SQLiteActivityStoreTests: XCTestCase {
         XCTAssertTrue(savedIntervals.isEmpty)
     }
 
+    func testDeleteRuleRemovesOnlyMatchingScopeAndValue() async throws {
+        let store = try SQLiteActivityStore(path: ":memory:")
+        try await store.upsert(.init(scope: .app, value: "shared", category: .productive, source: .user))
+        try await store.upsert(.init(scope: .domain, value: "shared", category: .unproductive, source: .user))
+
+        try await store.deleteRule(scope: .app, value: "shared")
+
+        let remaining = try await store.rules()
+        XCTAssertEqual(remaining, [.init(scope: .domain, value: "shared", category: .unproductive, source: .user)])
+    }
+
     func testIntervalsUseUUIDAsDeterministicTieBreakerForEqualStartTimes() async throws {
         let store = try SQLiteActivityStore(path: ":memory:")
         let start = Date(timeIntervalSince1970: 10)
@@ -211,6 +222,7 @@ private actor ControlledActivityStore: ActivityStoring {
     func intervals(from: Date, to: Date) throws -> [ActivityInterval] { [] }
     func rules() throws -> [Rule] { [] }
     func upsert(_ rule: Rule) throws {}
+    func deleteRule(scope: RuleScope, value: String) throws {}
     func deleteAllActivity() throws {}
 }
 
@@ -271,6 +283,7 @@ private actor SuspendingFirstInsertStore: ActivityStoring {
     func intervals(from: Date, to: Date) throws -> [ActivityInterval] { [] }
     func rules() throws -> [Rule] { [] }
     func upsert(_ rule: Rule) throws {}
+    func deleteRule(scope: RuleScope, value: String) throws {}
     func deleteAllActivity() throws {}
 }
 

@@ -58,6 +58,55 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(completedAfterPersistence)
     }
 
+    func testSavingRulePersistsAndRefreshesPublishedRules() async {
+        let recorder = AppMutationRecorder()
+        let rule = Rule(scope: .app, value: "com.apple.dt.Xcode", category: .productive, source: .user)
+        let emptySummary = Self.emptySummary
+        let model = AppModel(
+            monitor: makeMonitor(writer: AppMemoryWriter()),
+            calendar: utcCalendar,
+            loadStatistics: { _ in
+                AppStatisticsSnapshot(today: emptySummary, week: [], rules: [rule])
+            },
+            upsertRule: { await recorder.record(rule: $0) },
+            deleteRule: { _, _ in },
+            deleteAllActivity: {},
+            installsLifecycleObservers: false
+        )
+
+        let didSave = await model.saveRule(rule)
+        XCTAssertTrue(didSave)
+
+        let savedRule = await recorder.savedRule
+        XCTAssertEqual(savedRule, rule)
+        XCTAssertEqual(model.rules, [rule])
+        await model.shutdown()
+    }
+
+    func testDeletingActivityInvokesStoreAndRefreshesStatistics() async {
+        let recorder = AppMutationRecorder()
+        let emptySummary = Self.emptySummary
+        let model = AppModel(
+            monitor: makeMonitor(writer: AppMemoryWriter()),
+            calendar: utcCalendar,
+            loadStatistics: { _ in
+                AppStatisticsSnapshot(today: emptySummary, week: [], rules: [])
+            },
+            upsertRule: { _ in },
+            deleteRule: { _, _ in },
+            deleteAllActivity: { await recorder.recordActivityDeletion() },
+            installsLifecycleObservers: false
+        )
+
+        let didDelete = await model.deleteAllActivity()
+        XCTAssertTrue(didDelete)
+
+        let deletionCount = await recorder.activityDeletionCount
+        XCTAssertEqual(deletionCount, 1)
+        XCTAssertEqual(model.today, Self.emptySummary)
+        await model.shutdown()
+    }
+
     private var utcCalendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
@@ -89,6 +138,16 @@ final class AppModelTests: XCTestCase {
             sleeper: AppGateSleeper()
         )
     }
+
+    private static let emptySummary = DailySummary(
+        date: Date(timeIntervalSince1970: 0),
+        productiveSeconds: 0,
+        unproductiveSeconds: 0,
+        neutralSeconds: 0,
+        productivityScore: nil,
+        activityTotals: [],
+        timelineBuckets: []
+    )
 }
 
 private final class AppFakeClock: ActivityMonitorClock, @unchecked Sendable {
@@ -181,4 +240,12 @@ private actor AppGateSleeper: ActivityMonitorSleeping {
 private actor AppCompletionProbe {
     private(set) var value = false
     func markCompleted() { value = true }
+}
+
+private actor AppMutationRecorder {
+    private(set) var savedRule: Rule?
+    private(set) var activityDeletionCount = 0
+
+    func record(rule: Rule) { savedRule = rule }
+    func recordActivityDeletion() { activityDeletionCount += 1 }
 }

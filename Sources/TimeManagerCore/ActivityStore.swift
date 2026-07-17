@@ -38,6 +38,7 @@ public protocol ActivityStoring: Sendable {
     func intervals(from: Date, to: Date) async throws -> [ActivityInterval]
     func rules() async throws -> [Rule]
     func upsert(_ rule: Rule) async throws
+    func deleteRule(scope: RuleScope, value: String) async throws
     func deleteAllActivity() async throws
 }
 
