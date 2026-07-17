@@ -106,8 +106,13 @@ public final class AppModel: ObservableObject {
         self.loginItems = loginItems
         self.loginItemPreferences = loginItemPreferences
         self.browserAccess = browserAccess
-        loginItemStatus = loginItems.status
-        shouldSuggestLoginItem = loginItemPreferences.recordedChoice == nil && loginItems.status != .enabled
+        let initialLoginItemStatus = loginItems.status
+        let recordedLoginItemChoice = loginItemPreferences.recordedChoice
+        if recordedLoginItemChoice == nil && initialLoginItemStatus == .enabled {
+            loginItemPreferences.recordedChoice = true
+        }
+        loginItemStatus = initialLoginItemStatus
+        shouldSuggestLoginItem = recordedLoginItemChoice == nil && initialLoginItemStatus != .enabled
         today = Self.emptySummary(for: calendar.startOfDay(for: Date()))
         lifecycle = AppLifecycleCoordinator { [weak self] state in
             await self?.apply(state)

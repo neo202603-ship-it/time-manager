@@ -3,12 +3,13 @@ set -euo pipefail
 
 APP=".build/app/TimeManager.app"
 EXECUTABLE_PATTERN="/TimeManager.app/Contents/MacOS/TimeManagerApp$"
+KILL_COMMAND="${TIME_MANAGER_KILL_COMMAND:-kill}"
 
 bash scripts/build-app.sh
 
 existing_pids="$(pgrep -f "$EXECUTABLE_PATTERN" || true)"
 if [[ -n "$existing_pids" ]]; then
-  kill -TERM $existing_pids
+  "$KILL_COMMAND" -TERM $existing_pids || true
   for _ in {1..50}; do
     remaining_pids="$(pgrep -f "$EXECUTABLE_PATTERN" || true)"
     [[ -z "$remaining_pids" ]] && break
@@ -17,7 +18,7 @@ if [[ -n "$existing_pids" ]]; then
 
   remaining_pids="$(pgrep -f "$EXECUTABLE_PATTERN" || true)"
   if [[ -n "$remaining_pids" ]]; then
-    kill -KILL $remaining_pids
+    "$KILL_COMMAND" -KILL $remaining_pids || true
   fi
 fi
 

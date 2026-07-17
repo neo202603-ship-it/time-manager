@@ -87,14 +87,42 @@ public final class UserDefaultsLoginItemPreferenceStore: LoginItemPreferenceStor
     }
 }
 
-@MainActor
-public protocol BrowserAccessRequesting: AnyObject {
+public protocol BrowserAccessRequesting: Sendable {
     func requestAccess() async throws
 }
 
-@MainActor
-public final class AppleScriptBrowserAccessRequester: BrowserAccessRequesting {
-    public init() {}
+protocol AppleScriptExecuting: Sendable {
+    func executeAndDiscard(_ source: String) async -> Bool
+}
+
+final class SerialAppleScriptExecutor: AppleScriptExecuting, @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.neo.timemanager.apple-script")
+
+    func executeAndDiscard(_ source: String) async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let succeeded = autoreleasepool {
+                    guard let script = NSAppleScript(source: source) else { return false }
+                    var errorInfo: NSDictionary?
+                    _ = script.executeAndReturnError(&errorInfo)
+                    return errorInfo == nil
+                }
+                continuation.resume(returning: succeeded)
+            }
+        }
+    }
+}
+
+public final class AppleScriptBrowserAccessRequester: BrowserAccessRequesting, Sendable {
+    private let executor: any AppleScriptExecuting
+
+    public convenience init() {
+        self.init(executor: SerialAppleScriptExecutor())
+    }
+
+    init(executor: any AppleScriptExecuting) {
+        self.executor = executor
+    }
 
     public func requestAccess() async throws {
         let sources = [
@@ -103,24 +131,9 @@ public final class AppleScriptBrowserAccessRequester: BrowserAccessRequesting {
         ]
         var didFail = false
         for source in sources {
-            do {
-                try executeAndDiscard(source)
-            } catch {
-                didFail = true
-            }
+            if !(await executor.executeAndDiscard(source)) { didFail = true }
         }
         if didFail { throw BrowserAccessRequestError.executionFailed }
-    }
-
-    private func executeAndDiscard(_ source: String) throws {
-        guard let script = NSAppleScript(source: source) else {
-            throw BrowserAccessRequestError.executionFailed
-        }
-        var errorInfo: NSDictionary?
-        _ = script.executeAndReturnError(&errorInfo)
-        if errorInfo != nil {
-            throw BrowserAccessRequestError.executionFailed
-        }
     }
 }
 

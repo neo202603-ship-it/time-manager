@@ -48,3 +48,35 @@
 
 - 의도적으로 실제 로그인 항목 등록과 macOS 자동화 프롬프트는 자동 테스트하지 않았다. 서명된 앱에서의 최종 수동 확인은 사용자 선택과 OS 권한 상태를 변경하므로 제외했다.
 - 환경의 SwiftPM은 사용자 홈 캐시 접근 경고와 `sqlite3.pc` 탐색 경고를 출력하지만, Xcode 도구체인 빌드와 전체 테스트 결과에는 영향을 주지 않았다.
+
+## 리뷰 수정: PID 경합, MainActor 비차단, 첫 실행 선택
+
+### RED
+
+- `Tests/PackagingTests/test_run_app.sh`를 먼저 추가했다. TERM 대상 PID가 `pgrep` 직후 사라져 fake `kill -TERM`이 1을 반환하는 경우 기존 `set -e` 스크립트가 `open` 전에 종료되는 것을 확인했다.
+- 차단형 fake AppleScript executor, 로그인 항목 초기 활성화, 상태 매핑/멱등성, UserDefaults 재생성 테스트를 먼저 추가했다. `AppleScriptExecuting` 및 executor 주입 초기화가 없어 focused 빌드가 컴파일 실패하는 것을 확인했다.
+
+### GREEN
+
+- TERM/KILL은 예상 가능한 PID 소멸 오류를 허용하고 매번 `pgrep`로 생존 PID를 다시 확인한다. 셸 회귀 테스트에서 TERM 대상 소멸 후에도 `open` 호출, KILL은 최종 생존 PID `202`만 대상으로 함을 확인했다.
+- `BrowserAccessRequesting`의 MainActor 격리를 제거하고 `SerialAppleScriptExecutor` 전용 직렬 DispatchQueue에서 AppleScript를 실행한다. 반환 descriptor와 오류 dictionary는 즉시 폐기하며 기록하거나 전달하지 않는다.
+- 차단형 executor 테스트에서 첫 실행이 대기 중이어도 MainActor probe가 실행되고, Safari와 Chrome 두 번째 실행을 해제하기 전에는 요청이 완료되지 않음을 확인했다.
+- 첫 관찰 상태가 `.enabled`이고 선택 기록이 없으면 암묵적 수락 `true`를 저장한다. 이후 외부에서 비활성화된 상태로 모델을 재생성해도 첫 실행 제안을 다시 표시하지 않는 테스트가 통과했다.
+- `LoginItemManager`의 enabled/requiresApproval/notFound/notRegistered 매핑, 이미 활성/비활성인 경우 register/unregister 생략, UserDefaults store 재생성 후 `false` 유지 테스트가 통과했다.
+
+### 최종 검증
+
+- focused Swift: 5개 테스트, 실패 0.
+- shell regression: `run-app race regression passed`.
+- full XCTest: 75개 테스트, 실패 0.
+- release build 및 bundle smoke 통과.
+- `bash -n`으로 build/run/shell regression 스크립트 문법 통과.
+- `codesign --verify --deep --strict` 및 `git diff --check` 통과.
+
+### 리뷰 후 자체 검토
+
+- 테스트의 fake kill 경로만 `TIME_MANAGER_KILL_COMMAND`로 주입하며 실제 기본값은 shell `kill`이다.
+- TERM/KILL의 경합 오류만 무시하고 빌드 실패와 최종 `open` 실패는 계속 `set -e`로 전파한다.
+- AppleScript 명령은 Safari/Chrome 순서로 직렬 실행되어 권한 귀속이 각 bundle ID에 유지된다.
+- 비동기 실행기는 URL 문자열이나 `NSDictionary` 내용을 외부로 반환하지 않으며 로그 호출도 없다.
+- 실제 자동화 승인이나 로그인 항목 변경은 테스트에서 수행하지 않았다.

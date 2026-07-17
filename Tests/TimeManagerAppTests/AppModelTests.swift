@@ -19,6 +19,25 @@ final class AppModelTests: XCTestCase {
         await model.shutdown()
     }
 
+    func testAlreadyEnabledLoginItemRecordsImplicitAcceptance() async {
+        let preferences = MemoryLoginItemPreferenceStore()
+        let model = makeModel(
+            loginItems: FakeLoginItemManager(status: .enabled),
+            loginItemPreferences: preferences
+        )
+
+        XCTAssertFalse(model.shouldSuggestLoginItem)
+        XCTAssertEqual(preferences.recordedChoice, true)
+        await model.shutdown()
+
+        let relaunchedAfterExternalDisable = makeModel(
+            loginItems: FakeLoginItemManager(status: .notRegistered),
+            loginItemPreferences: preferences
+        )
+        XCTAssertFalse(relaunchedAfterExternalDisable.shouldSuggestLoginItem)
+        await relaunchedAfterExternalDisable.shutdown()
+    }
+
     func testLoginItemChangeReadsActualStatusAndSanitizesFailure() async {
         let loginItems = FakeLoginItemManager(
             status: .notRegistered,
@@ -46,7 +65,8 @@ final class AppModelTests: XCTestCase {
         let requested = await model.requestBrowserAccess()
 
         XCTAssertTrue(requested)
-        XCTAssertEqual(browserAccess.requestCount, 1)
+        let requestCount = await browserAccess.requestCount
+        XCTAssertEqual(requestCount, 1)
         XCTAssertNil(model.operationErrorMessage)
         await model.shutdown()
     }
@@ -313,8 +333,7 @@ private final class MemoryLoginItemPreferenceStore: LoginItemPreferenceStoring {
     var recordedChoice: Bool?
 }
 
-@MainActor
-private final class FakeBrowserAccessRequester: BrowserAccessRequesting {
+private actor FakeBrowserAccessRequester: BrowserAccessRequesting {
     private(set) var requestCount = 0
     private let error: Error?
 
