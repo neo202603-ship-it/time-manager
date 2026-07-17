@@ -18,6 +18,10 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var operationErrorMessage: String?
     @Published public private(set) var onboardingCompleted: Bool
     @Published public private(set) var writerHealth = ActivityWriterHealth(pendingCount: 0, retryCount: 0, droppedCount: 0)
+    @Published public private(set) var domainTrackingEnabled: Bool
+
+    private static let onboardingKey = "privacyOnboardingCompleted"
+    private static let domainTrackingKey = "browserDomainTrackingEnabled"
 
     private let monitor: ActivityMonitor
     private let loadStatistics: @Sendable (Date) async -> AppStatisticsSnapshot?
@@ -34,6 +38,7 @@ public final class AppModel: ObservableObject {
     private var startupTask: Task<Void, Never>?
     private var shutdownTask: Task<Void, Never>?
     private var statisticsTimerTask: Task<Void, Never>?
+    private var persistenceDiagnosticMessage: String?
 
     public static var live: AppModel {
         get throws {
@@ -45,12 +50,17 @@ public final class AppModel: ObservableObject {
             let classifier = try ClassificationEngine(defaultRulesData: rulesData)
             let calendar = Calendar.autoupdatingCurrent
             let writer = RetryingActivityWriter(store: store)
+            let defaults = UserDefaults.standard
+            let onboardingCompleted = defaults.bool(forKey: onboardingKey)
+            let domainTrackingEnabled = defaults.object(forKey: domainTrackingKey) as? Bool
+                ?? onboardingCompleted
             let monitor = ActivityMonitor(
                 frontmostApp: WorkspaceFrontmostAppProvider(),
                 idleTime: CGEventIdleTimeProvider(),
                 browserDomain: AppleEventBrowserDomainProvider(),
                 writer: writer,
-                pollInterval: ProductMetadata.pollInterval
+                pollInterval: ProductMetadata.pollInterval,
+                domainTrackingEnabled: domainTrackingEnabled
             )
 
             let model = AppModel(
@@ -78,6 +88,9 @@ public final class AppModel: ObservableObject {
             statistics: statistics,
             calendar: calendar
         )
+        let onboardingCompleted = UserDefaults.standard.bool(forKey: Self.onboardingKey)
+        let domainTrackingEnabled = UserDefaults.standard.object(forKey: Self.domainTrackingKey) as? Bool
+            ?? onboardingCompleted
         self.init(
             monitor: monitor,
             calendar: calendar,
@@ -87,7 +100,8 @@ public final class AppModel: ObservableObject {
             upsertRule: { try await store.upsert($0) },
             deleteRule: { try await store.deleteRule(scope: $0, value: $1) },
             deleteAllActivity: { try await store.deleteAllActivity() },
-            onboardingCompleted: UserDefaults.standard.bool(forKey: "privacyOnboardingCompleted"),
+            onboardingCompleted: onboardingCompleted,
+            domainTrackingEnabled: domainTrackingEnabled,
             installsLifecycleObservers: true
         )
         let model = self
@@ -109,6 +123,7 @@ public final class AppModel: ObservableObject {
         loginItemPreferences: any LoginItemPreferenceStoring = UserDefaultsLoginItemPreferenceStore(),
         browserAccess: any BrowserAccessRequesting = AppleEventBrowserAccessRequester(),
         onboardingCompleted: Bool = true,
+        domainTrackingEnabled: Bool = true,
         installsLifecycleObservers: Bool
     ) {
         self.monitor = monitor
@@ -121,6 +136,7 @@ public final class AppModel: ObservableObject {
         self.loginItemPreferences = loginItemPreferences
         self.browserAccess = browserAccess
         self.onboardingCompleted = onboardingCompleted
+        self.domainTrackingEnabled = domainTrackingEnabled
         let initialLoginItemStatus = loginItems.status
         let recordedLoginItemChoice = loginItemPreferences.recordedChoice
         if recordedLoginItemChoice == nil && initialLoginItemStatus == .enabled {
@@ -191,9 +207,15 @@ public final class AppModel: ObservableObject {
     }
 
     public func completeOnboarding(enableLoginItem: Bool, requestBrowserPermission: Bool) async {
-        if enableLoginItem { _ = setLoginItemEnabled(true) }
-        if requestBrowserPermission { _ = await requestBrowserAccess() }
-        UserDefaults.standard.set(true, forKey: "privacyOnboardingCompleted")
+        recordLoginItemSuggestionChoice(enabled: enableLoginItem)
+        if requestBrowserPermission {
+            _ = await requestBrowserAccess()
+        } else {
+            domainTrackingEnabled = false
+            UserDefaults.standard.set(false, forKey: Self.domainTrackingKey)
+            await monitor.setDomainTrackingEnabled(false)
+        }
+        UserDefaults.standard.set(true, forKey: Self.onboardingKey)
         onboardingCompleted = true
         start()
     }
@@ -202,9 +224,15 @@ public final class AppModel: ObservableObject {
     public func requestBrowserAccess() async -> Bool {
         do {
             try await browserAccess.requestAccess()
+            domainTrackingEnabled = true
+            UserDefaults.standard.set(true, forKey: Self.domainTrackingKey)
+            await monitor.setDomainTrackingEnabled(true)
             operationErrorMessage = nil
             return true
         } catch {
+            domainTrackingEnabled = false
+            UserDefaults.standard.set(false, forKey: Self.domainTrackingKey)
+            await monitor.setDomainTrackingEnabled(false)
             operationErrorMessage = "브라우저 접근 권한을 확인하지 못했습니다. 시스템 설정의 자동화에서 권한을 확인해 주세요."
             return false
         }
@@ -345,12 +373,19 @@ public final class AppModel: ObservableObject {
         appCategories = snapshot.appCategories
     }
 
-    private func apply(_ health: ActivityWriterHealth) {
+    func apply(_ health: ActivityWriterHealth) {
         writerHealth = health
         if health.droppedCount > 0 {
-            operationErrorMessage = "저장 오류가 계속되어 일부 오래된 활동이 보존되지 못했습니다."
+            let message = "저장 오류가 계속되어 일부 오래된 활동이 보존되지 못했습니다."
+            operationErrorMessage = message
+            persistenceDiagnosticMessage = message
         } else if health.retryCount > 0 && health.pendingCount > 0 {
-            operationErrorMessage = "활동 기록 저장을 다시 시도하고 있습니다."
+            let message = "활동 기록 저장을 다시 시도하고 있습니다."
+            operationErrorMessage = message
+            persistenceDiagnosticMessage = message
+        } else if let persistenceDiagnosticMessage, health.pendingCount == 0 {
+            if operationErrorMessage == persistenceDiagnosticMessage { operationErrorMessage = nil }
+            self.persistenceDiagnosticMessage = nil
         }
     }
 
@@ -511,6 +546,7 @@ private struct StatisticsLoader: Sendable {
             async let rules = store.rules()
             var (loadedIntervals, loadedRules) = try await (intervals, rules)
             if let provisional, provisional.duration > 0 { loadedIntervals.append(provisional) }
+            loadedIntervals = ActivityInterval.deduplicatingByID(loadedIntervals)
             guard !Task.isCancelled else { return nil }
             var appCategories: [String: ActivityCategory] = [:]
             for interval in loadedIntervals {

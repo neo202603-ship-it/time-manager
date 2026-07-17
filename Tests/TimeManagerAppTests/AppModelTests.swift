@@ -7,12 +7,18 @@ import TimeManagerCore
 final class AppModelTests: XCTestCase {
     func testFirstRunDoesNotStartTrackingUntilPrivacyChoiceCompletesOnboarding() async {
         UserDefaults.standard.removeObject(forKey: "privacyOnboardingCompleted")
-        defer { UserDefaults.standard.removeObject(forKey: "privacyOnboardingCompleted") }
+        UserDefaults.standard.removeObject(forKey: "browserDomainTrackingEnabled")
+        defer {
+            UserDefaults.standard.removeObject(forKey: "privacyOnboardingCompleted")
+            UserDefaults.standard.removeObject(forKey: "browserDomainTrackingEnabled")
+        }
         let browser = FakeBrowserAccessRequester()
+        let loginPreferences = MemoryLoginItemPreferenceStore()
         let model = AppModel(
             monitor: makeMonitor(writer: AppMemoryWriter()),
             calendar: utcCalendar,
             loadStatistics: { _ in nil },
+            loginItemPreferences: loginPreferences,
             browserAccess: browser,
             onboardingCompleted: false,
             installsLifecycleObservers: false
@@ -25,6 +31,9 @@ final class AppModelTests: XCTestCase {
 
         XCTAssertTrue(model.onboardingCompleted)
         XCTAssertTrue(model.isTracking)
+        XCTAssertFalse(model.domainTrackingEnabled)
+        XCTAssertFalse(model.shouldSuggestLoginItem)
+        XCTAssertEqual(loginPreferences.recordedChoice, false)
         let requestCount = await browser.requestCount
         XCTAssertEqual(requestCount, 0)
         await model.shutdown()
@@ -83,8 +92,9 @@ final class AppModelTests: XCTestCase {
     }
 
     func testBrowserAccessRetryDoesNotReceiveOrPersistURLResult() async {
+        defer { UserDefaults.standard.removeObject(forKey: "browserDomainTrackingEnabled") }
         let browserAccess = FakeBrowserAccessRequester()
-        let model = makeModel(browserAccess: browserAccess)
+        let model = makeModel(browserAccess: browserAccess, domainTrackingEnabled: false)
 
         let requested = await model.requestBrowserAccess()
 
@@ -92,22 +102,34 @@ final class AppModelTests: XCTestCase {
         let requestCount = await browserAccess.requestCount
         XCTAssertEqual(requestCount, 1)
         XCTAssertNil(model.operationErrorMessage)
+        XCTAssertTrue(model.domainTrackingEnabled)
         await model.shutdown()
     }
 
     func testBrowserAccessRetryFailureIsNonblockingAndLocalized() async {
+        defer { UserDefaults.standard.removeObject(forKey: "browserDomainTrackingEnabled") }
         let browserAccess = FakeBrowserAccessRequester(error: NSError(
             domain: "test",
             code: 2,
             userInfo: [NSLocalizedDescriptionKey: "https://private.example/account"]
         ))
-        let model = makeModel(browserAccess: browserAccess)
+        let model = makeModel(browserAccess: browserAccess, domainTrackingEnabled: false)
 
         let requested = await model.requestBrowserAccess()
 
         XCTAssertFalse(requested)
         XCTAssertEqual(model.operationErrorMessage, "브라우저 접근 권한을 확인하지 못했습니다. 시스템 설정의 자동화에서 권한을 확인해 주세요.")
         XCTAssertFalse(model.operationErrorMessage?.contains("private.example") == true)
+        XCTAssertFalse(model.domainTrackingEnabled)
+        await model.shutdown()
+    }
+
+    func testPersistenceDiagnosticClearsAfterPendingWriterRecovers() async {
+        let model = makeModel()
+        model.apply(ActivityWriterHealth(pendingCount: 1, retryCount: 1, droppedCount: 0))
+        XCTAssertEqual(model.operationErrorMessage, "활동 기록 저장을 다시 시도하고 있습니다.")
+        model.apply(ActivityWriterHealth(pendingCount: 0, retryCount: 1, droppedCount: 0))
+        XCTAssertNil(model.operationErrorMessage)
         await model.shutdown()
     }
 
@@ -165,7 +187,12 @@ final class AppModelTests: XCTestCase {
         clock.advance(by: 5)
         await model.refreshStatistics(now: clock.now().wall)
         XCTAssertEqual(model.today.productiveSeconds, 10, accuracy: 0.001)
+        let capturedBeforePersistence = await monitor.currentIntervalSnapshot()!
         await monitor.pause()
+        let persistedAfterCapture = try await store.intervals(from: .distantPast, to: .distantFuture)
+        let raced = ActivityInterval.deduplicatingByID(persistedAfterCapture + [capturedBeforePersistence])
+        XCTAssertEqual(raced.count, 1)
+        XCTAssertEqual(statistics.today(now: clock.now().wall, intervals: raced, rules: []).productiveSeconds, 10, accuracy: 0.001)
         await model.refreshStatistics(now: clock.now().wall)
         XCTAssertEqual(model.today.productiveSeconds, 10, accuracy: 0.001)
         await model.shutdown()
@@ -286,13 +313,16 @@ final class AppModelTests: XCTestCase {
 
     func testDeleteAbortsVisiblyWhenPendingActivityCannotQuiesce() async {
         let recorder = AppMutationRecorder()
+        let monitor = makeMonitor(writer: AppPermanentlyFailingFlushWriter())
         let model = AppModel(
-            monitor: makeMonitor(writer: AppPermanentlyFailingFlushWriter()),
+            monitor: monitor,
             calendar: utcCalendar,
             loadStatistics: { _ in nil },
             deleteAllActivity: { await recorder.recordActivityDeletion() },
             installsLifecycleObservers: false
         )
+        let initialPause = await monitor.pause(flushTimeout: .milliseconds(1))
+        XCTAssertFalse(initialPause)
         let deleted = await model.deleteAllActivity()
         XCTAssertFalse(deleted)
         let deletionCount = await recorder.activityDeletionCount
@@ -371,7 +401,8 @@ final class AppModelTests: XCTestCase {
     private func makeModel(
         loginItems: any LoginItemManaging = FakeLoginItemManager(status: .notRegistered),
         loginItemPreferences: any LoginItemPreferenceStoring = MemoryLoginItemPreferenceStore(),
-        browserAccess: any BrowserAccessRequesting = FakeBrowserAccessRequester()
+        browserAccess: any BrowserAccessRequesting = FakeBrowserAccessRequester(),
+        domainTrackingEnabled: Bool = true
     ) -> AppModel {
         AppModel(
             monitor: makeMonitor(writer: AppMemoryWriter()),
@@ -380,6 +411,7 @@ final class AppModelTests: XCTestCase {
             loginItems: loginItems,
             loginItemPreferences: loginItemPreferences,
             browserAccess: browserAccess,
+            domainTrackingEnabled: domainTrackingEnabled,
             installsLifecycleObservers: false
         )
     }

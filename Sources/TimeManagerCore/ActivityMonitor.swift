@@ -59,6 +59,7 @@ public actor ActivityMonitor {
     private let sleeper: any ActivityMonitorSleeping
     private let pollInterval: Duration
     private let failureHandler: FailureHandler?
+    private var domainTrackingEnabled: Bool
 
     private var machine: ActivitySessionMachine
     private var mode: Mode = .active
@@ -84,6 +85,7 @@ public actor ActivityMonitor {
         sleeper: any ActivityMonitorSleeping = TaskActivityMonitorSleeper(),
         pollInterval: Duration = .seconds(5),
         idleThreshold: TimeInterval = 300,
+        domainTrackingEnabled: Bool = true,
         failureHandler: FailureHandler? = nil
     ) {
         self.clock = clock
@@ -94,12 +96,18 @@ public actor ActivityMonitor {
         self.sleeper = sleeper
         self.pollInterval = pollInterval
         self.machine = ActivitySessionMachine(idleThreshold: idleThreshold)
+        self.domainTrackingEnabled = domainTrackingEnabled
         self.failureHandler = failureHandler
     }
 
     public func setStateHandler(_ handler: StateHandler?) {
         stateHandler = handler
         handler?(state)
+    }
+
+    public func setDomainTrackingEnabled(_ enabled: Bool) {
+        domainTrackingEnabled = enabled
+        if !enabled { publish(browserPermissionLimited: false) }
     }
 
     public func currentIntervalSnapshot() -> ActivityInterval? {
@@ -142,7 +150,7 @@ public actor ActivityMonitor {
 
         var identity = baseIdentity
         var browserLimited = false
-        if Self.browserBundleIDs.contains(baseIdentity.appBundleID) {
+        if domainTrackingEnabled, Self.browserBundleIDs.contains(baseIdentity.appBundleID) {
             do {
                 let rawDomain = try await browserDomain.activeDomain(for: baseIdentity.appBundleID)
                 let domain = rawDomain.flatMap(Self.sanitizeDomain)
@@ -181,10 +189,11 @@ public actor ActivityMonitor {
     }
 
     public func pause(flushTimeout: Duration?) async -> Bool {
-        guard mode == .active else { return true }
-        mode = .paused
-        publish(isTracking: false, clearCurrentActivity: true)
-        await emit(.pause)
+        if mode == .active {
+            mode = .paused
+            publish(isTracking: false, clearCurrentActivity: true)
+            await emit(.pause)
+        }
         if let flushTimeout { return await writer.flush(timeout: flushTimeout) }
         await writer.flush()
         return true

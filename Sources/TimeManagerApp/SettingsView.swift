@@ -22,7 +22,10 @@ struct SettingsView: View {
                 LabeledContent("활동 추적") {
                     Label(model.isTracking ? "추적 중" : "일시정지", systemImage: model.isTracking ? "record.circle.fill" : "pause.circle.fill")
                 }
-                if model.browserPermissionState == .limited {
+                if !model.domainTrackingEnabled {
+                    Label("브라우저 도메인 추적이 꺼져 있어 Safari·Chrome을 앱 단위로 기록합니다.", systemImage: "hand.raised")
+                        .foregroundStyle(.secondary)
+                } else if model.browserPermissionState == .limited {
                     Label("브라우저 주소 접근 권한이 제한되어 도메인 대신 앱 단위로 기록합니다.", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                         .accessibilityLabel("브라우저 권한 제한. 도메인 대신 앱 단위로 기록합니다.")

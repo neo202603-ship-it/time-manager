@@ -33,6 +33,7 @@ public enum ActivitySessionEvent: Sendable {
 
 public struct ActivitySessionMachine: Sendable {
     private struct OpenInterval: Sendable {
+        let id: UUID
         let identity: ActivityIdentity
         let monotonicStart: TimeInterval
         let wallStart: Date
@@ -68,6 +69,12 @@ public struct ActivitySessionMachine: Sendable {
                 return []
             }
 
+            guard isCoherent(current, at: monotonicTime, wallTime: wallTime) else {
+                openInterval = nil
+                openExactly(identity: identity, at: monotonicTime, wallTime: wallTime)
+                return []
+            }
+
             guard current.identity != identity else {
                 return []
             }
@@ -93,10 +100,11 @@ public struct ActivitySessionMachine: Sendable {
     /// A privacy-safe, in-memory view of the current interval. It never closes or persists it.
     public func snapshot(at monotonicTime: TimeInterval, wallTime: Date) -> ActivityInterval? {
         guard let current = openInterval else { return nil }
+        guard lastEmittedEnd.map({ current.wallStart >= $0 }) ?? true else { return nil }
         let elapsed = max(0, monotonicTime - current.monotonicStart)
         let expectedEnd = current.wallStart.addingTimeInterval(elapsed)
         guard abs(wallTime.timeIntervalSince(expectedEnd)) <= wallClockTolerance else { return nil }
-        return ActivityInterval(identity: current.identity, start: current.wallStart, end: expectedEnd)
+        return ActivityInterval(id: current.id, identity: current.identity, start: current.wallStart, end: expectedEnd)
     }
 
     private mutating func open(
@@ -118,6 +126,7 @@ public struct ActivitySessionMachine: Sendable {
         wallTime: Date
     ) {
         openInterval = OpenInterval(
+            id: UUID(),
             identity: identity,
             monotonicStart: monotonicTime,
             wallStart: wallTime
@@ -139,6 +148,7 @@ public struct ActivitySessionMachine: Sendable {
         }
         guard lastEmittedEnd.map({ current.wallStart >= $0 }) ?? true else { return nil }
         let interval = ActivityInterval(
+            id: current.id,
             identity: current.identity,
             start: current.wallStart,
             end: end
@@ -157,6 +167,7 @@ public struct ActivitySessionMachine: Sendable {
               lastEmittedEnd.map({ current.wallStart >= $0 }) ?? true
         else { return nil }
         let interval = ActivityInterval(
+            id: current.id,
             identity: current.identity,
             start: current.wallStart,
             end: wallTime
@@ -187,11 +198,28 @@ public struct ActivitySessionMachine: Sendable {
         )
         let end = current.wallStart.addingTimeInterval(retainedDuration)
         let interval = ActivityInterval(
+            id: current.id,
             identity: current.identity,
             start: current.wallStart,
             end: end
         )
         lastEmittedEnd = interval.end
         return [interval]
+    }
+
+    private func isCoherent(
+        _ current: OpenInterval,
+        at monotonicTime: TimeInterval,
+        wallTime: Date
+    ) -> Bool {
+        let elapsed = max(0, monotonicTime - current.monotonicStart)
+        return abs(wallTime.timeIntervalSince(current.wallStart.addingTimeInterval(elapsed))) <= wallClockTolerance
+    }
+}
+
+public extension ActivityInterval {
+    static func deduplicatingByID(_ intervals: [ActivityInterval]) -> [ActivityInterval] {
+        var seen: Set<UUID> = []
+        return intervals.filter { seen.insert($0.id).inserted }
     }
 }

@@ -303,4 +303,30 @@ final class ActivitySessionTests: XCTestCase {
         XCTAssertEqual(machine.snapshot(at: 10, wallTime: Date(timeIntervalSince1970: 1_010))?.duration, 10)
         XCTAssertEqual(machine.handle(.pause, at: 10, wallTime: Date(timeIntervalSince1970: 1_010)).first?.duration, 10)
     }
+
+    func testSnapshotAndPersistedIntervalReuseStableIDForDeduplication() {
+        var machine = ActivitySessionMachine(idleThreshold: 300)
+        _ = machine.handle(.observed(codex, lastInputAgo: 0), at: 0, wallTime: Date(timeIntervalSince1970: 1_000))
+        let snapshot = machine.snapshot(at: 5, wallTime: Date(timeIntervalSince1970: 1_005))!
+        let persisted = machine.handle(.pause, at: 10, wallTime: Date(timeIntervalSince1970: 1_010)).first!
+        XCTAssertEqual(snapshot.id, persisted.id)
+        XCTAssertEqual(ActivityInterval.deduplicatingByID([persisted, snapshot]), [persisted])
+    }
+
+    func testSameIdentityForwardClockDriftDiscardsAndReanchorsSnapshot() {
+        var machine = ActivitySessionMachine(idleThreshold: 300, wallClockTolerance: 5)
+        _ = machine.handle(.observed(codex, lastInputAgo: 0), at: 0, wallTime: Date(timeIntervalSince1970: 1_000))
+        XCTAssertTrue(machine.handle(.observed(codex, lastInputAgo: 0), at: 10, wallTime: Date(timeIntervalSince1970: 5_000)).isEmpty)
+        XCTAssertEqual(machine.snapshot(at: 15, wallTime: Date(timeIntervalSince1970: 5_005))?.start, Date(timeIntervalSince1970: 5_000))
+        XCTAssertEqual(machine.handle(.pause, at: 15, wallTime: Date(timeIntervalSince1970: 5_005)).first?.end, Date(timeIntervalSince1970: 5_005))
+    }
+
+    func testSameIdentityBackwardClockDriftNeverEmitsFutureInterval() {
+        var machine = ActivitySessionMachine(idleThreshold: 300, wallClockTolerance: 5)
+        _ = machine.handle(.observed(codex, lastInputAgo: 0), at: 0, wallTime: Date(timeIntervalSince1970: 5_000))
+        XCTAssertTrue(machine.handle(.observed(codex, lastInputAgo: 0), at: 10, wallTime: Date(timeIntervalSince1970: 1_000)).isEmpty)
+        let snapshot = machine.snapshot(at: 15, wallTime: Date(timeIntervalSince1970: 1_005))
+        XCTAssertEqual(snapshot?.start, Date(timeIntervalSince1970: 1_000))
+        XCTAssertLessThanOrEqual(snapshot!.end, Date(timeIntervalSince1970: 1_005))
+    }
 }

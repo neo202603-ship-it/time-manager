@@ -34,6 +34,15 @@ final class ActivityMonitorTests: XCTestCase {
         XCTAssertTrue(state.browserPermissionLimited)
     }
 
+    func testBrowserDomainProviderIsNeverInvokedWhenDomainTrackingOptedOut() async {
+        let fixture = Fixture(app: safari, domainTrackingEnabled: false)
+        await fixture.monitor.tick()
+        let requestCount = await fixture.browser.requestCount
+        let state = await fixture.monitor.state
+        XCTAssertEqual(requestCount, 0)
+        XCTAssertEqual(state.currentActivity, safari)
+    }
+
     func testPauseClosesCurrentIntervalAndIgnoresObservationsUntilResume() async {
         let fixture = Fixture(app: codex)
         await fixture.monitor.tick()
@@ -83,6 +92,8 @@ final class ActivityMonitorTests: XCTestCase {
         await monitor.tick()
         let paused = await monitor.pause(flushTimeout: .milliseconds(10))
         XCTAssertFalse(paused)
+        let pausedAgain = await monitor.pause(flushTimeout: .milliseconds(10))
+        XCTAssertFalse(pausedAgain, "paused state must still report pending writer failure")
         await monitor.resume()
         await monitor.tick()
         let stopped = await monitor.stop(flushTimeout: .milliseconds(10))
@@ -311,6 +322,7 @@ private extension ActivityMonitorTests {
         init(
             app: ActivityIdentity,
             idleThreshold: TimeInterval = 300,
+            domainTrackingEnabled: Bool = true,
             sleeper: any ActivityMonitorSleeping = GateSleeper()
         ) {
             clock = FakeClock(wall: Date(timeIntervalSince1970: 1_000), monotonic: 0)
@@ -323,7 +335,8 @@ private extension ActivityMonitorTests {
                 writer: writer,
                 sleeper: sleeper,
                 pollInterval: .seconds(5),
-                idleThreshold: idleThreshold
+                idleThreshold: idleThreshold,
+                domainTrackingEnabled: domainTrackingEnabled
             )
         }
     }
@@ -376,8 +389,9 @@ private actor FakeIdle: IdleTimeProviding {
 
 private actor FakeBrowser: BrowserDomainProviding {
     private var value: String?
+    private(set) var requestCount = 0
     func set(_ value: String?) { self.value = value }
-    func activeDomain(for bundleID: String) throws -> String? { value }
+    func activeDomain(for bundleID: String) throws -> String? { requestCount += 1; return value }
 }
 
 private actor MemoryWriter: ActivityIntervalWriting {
