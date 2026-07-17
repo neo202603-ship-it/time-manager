@@ -53,7 +53,7 @@ README.md                              한국어 빌드·실행·개인정보 �
 
 ---
 
-### 작업 1: 빌드 가능한 네이티브 앱 뼈대와 번들 생성
+### Task 1: 빌드 가능한 네이티브 앱 뼈대와 번들 생성
 
 **파일:**
 - 생성: `Package.swift`
@@ -171,7 +171,7 @@ git commit -m "feat: scaffold native macOS menu bar app"
 
 ---
 
-### 작업 2: 활동 모델과 수정 가능한 분류 엔진
+### Task 2: 활동 모델과 수정 가능한 분류 엔진
 
 **파일:**
 - 생성: `Sources/TimeManagerCore/Models.swift`
@@ -268,7 +268,7 @@ git commit -m "feat: add editable activity classification"
 
 ---
 
-### 작업 3: 자리 비움 보정 활동 구간 상태기계
+### Task 3: 자리 비움 보정 활동 구간 상태기계
 
 **파일:**
 - 생성: `Sources/TimeManagerCore/ActivitySession.swift`
@@ -336,7 +336,7 @@ git commit -m "feat: track idle-aware activity intervals"
 
 ---
 
-### 작업 4: URL 비보존 도메인 추출과 macOS 시스템 제공기
+### Task 4: URL 비보존 도메인 추출과 macOS 시스템 제공기
 
 **파일:**
 - 생성: `Sources/TimeManagerCore/Monitoring.swift`
@@ -420,7 +420,7 @@ git commit -m "feat: read privacy-safe macOS activity context"
 
 ---
 
-### 작업 5: SQLite 활동·규칙 저장소와 제한된 재시도 대기열
+### Task 5: SQLite 활동·규칙 저장소와 제한된 재시도 대기열
 
 **파일:**
 - 생성: `Sources/TimeManagerCore/ActivityStore.swift`
@@ -507,7 +507,7 @@ git commit -m "feat: persist local activity and classification rules"
 
 ---
 
-### 작업 6: 오늘·최근 7일 통계와 규칙 재집계
+### Task 6: 오늘·최근 7일 통계와 규칙 재집계
 
 **파일:**
 - 생성: `Sources/TimeManagerCore/StatisticsService.swift`
@@ -572,7 +572,7 @@ git commit -m "feat: aggregate daily and weekly productivity"
 
 ---
 
-### 작업 7: 실제 추적 오케스트레이터와 수명주기 연결
+### Task 7: 실제 추적 오케스트레이터와 수명주기 연결
 
 **파일:**
 - 수정: `Sources/TimeManagerCore/Monitoring.swift`
@@ -633,7 +633,7 @@ git commit -m "feat: connect resilient background activity tracking"
 
 ---
 
-### 작업 8: 카드형 메뉴 막대, 오늘·주간·규칙 화면
+### Task 8: 카드형 메뉴 막대, 오늘·주간·규칙 화면
 
 **파일:**
 - 수정: `Sources/TimeManagerApp/TimeManagerApp.swift`
@@ -689,7 +689,7 @@ git commit -m "feat: add daily weekly and rule management UI"
 
 ---
 
-### 작업 9: 로그인 자동 실행, 권한 안내, 전체 삭제
+### Task 9: 로그인 자동 실행, 권한 안내, 전체 삭제
 
 **파일:**
 - 생성: `Sources/TimeManagerApp/LoginItemManager.swift`
@@ -744,7 +744,7 @@ git commit -m "feat: finish local privacy and startup controls"
 
 ---
 
-### 작업 10: 실제 앱 흐름과 성능 인수 검증
+### Task 10: 실제 앱 흐름과 성능 인수 검증
 
 **파일:**
 - 생성: `docs/manual-acceptance.md`
