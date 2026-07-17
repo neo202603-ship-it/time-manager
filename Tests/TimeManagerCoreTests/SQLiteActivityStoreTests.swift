@@ -123,7 +123,7 @@ final class SQLiteActivityStoreTests: XCTestCase {
             appVersion: "1.0", buildVersion: "1", policy: policy
         )
         try await store.finishSession(
-            id: id, endedAt: Date(timeIntervalSince1970: 110), reason: .userQuit
+            id: id, endedAt: Date(timeIntervalSince1970: 110), reason: .userQuit, policy: policy
         )
         try await store.acknowledgeSession(id: id)
 
@@ -148,7 +148,8 @@ final class SQLiteActivityStoreTests: XCTestCase {
             appVersion: "1.0", buildVersion: "1", policy: seedPolicy
         )
         try await store.finishSession(
-            id: expiredID, endedAt: Date(timeIntervalSince1970: 1), reason: .systemTermination
+            id: expiredID, endedAt: Date(timeIntervalSince1970: 1),
+            reason: .systemTermination, policy: seedPolicy
         )
         _ = try await store.startSession(
             id: eligibleID, startedAt: Date(timeIntervalSince1970: 2 * day),
@@ -156,7 +157,7 @@ final class SQLiteActivityStoreTests: XCTestCase {
         )
         try await store.finishSession(
             id: eligibleID, endedAt: Date(timeIntervalSince1970: 2 * day + 1),
-            reason: .systemTermination
+            reason: .systemTermination, policy: seedPolicy
         )
         _ = try await store.startSession(
             id: staleOpenID, startedAt: Date(timeIntervalSince1970: 31 * day),
@@ -187,7 +188,8 @@ final class SQLiteActivityStoreTests: XCTestCase {
                 appVersion: "1.0", buildVersion: "1", policy: seedPolicy
             )
             try await store.finishSession(
-                id: id, endedAt: startedAt.addingTimeInterval(1), reason: .systemTermination
+                id: id, endedAt: startedAt.addingTimeInterval(1),
+                reason: .systemTermination, policy: seedPolicy
             )
             completedIDs.append(id)
         }
@@ -222,7 +224,8 @@ final class SQLiteActivityStoreTests: XCTestCase {
             appVersion: "1.0", buildVersion: "1", policy: policy
         )
         try await store.finishSession(
-            id: completedID, endedAt: Date(timeIntervalSince1970: 110), reason: .userQuit
+            id: completedID, endedAt: Date(timeIntervalSince1970: 110),
+            reason: .userQuit, policy: policy
         )
         _ = try await store.startSession(
             id: activeID, startedAt: Date(timeIntervalSince1970: 200),

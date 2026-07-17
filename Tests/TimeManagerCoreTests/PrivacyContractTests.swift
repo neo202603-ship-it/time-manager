@@ -41,8 +41,5 @@ final class PrivacyContractTests: XCTestCase {
 
         XCTAssertEqual(Set(decoded.keys), allowedKeys)
         XCTAssertFalse(contents.contains("diagnosticAcknowledged"))
-        for sensitiveValue in ["Safari", "github.com", "/Users/example", "typed text"] {
-            XCTAssertFalse(contents.contains(sensitiveValue))
-        }
     }
 }

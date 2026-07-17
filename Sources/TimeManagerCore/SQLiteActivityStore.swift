@@ -281,40 +281,7 @@ public actor SQLiteActivityStore: ActivityStoring, AppSessionStoring {
                 try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "insert session")
             }
 
-            try withStatement(
-                "DELETE FROM app_sessions WHERE ended_at IS NOT NULL AND started_at < ?;",
-                operation: "delete aged sessions"
-            ) { statement in
-                try check(
-                    sqlite3_bind_double(
-                        statement,
-                        1,
-                        startedAt.timeIntervalSince1970 - policy.maxAge
-                    ),
-                    operation: "bind session age cutoff"
-                )
-                try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "delete aged sessions")
-            }
-
-            try withStatement(
-                """
-                DELETE FROM app_sessions
-                WHERE ended_at IS NOT NULL
-                  AND id NOT IN (
-                    SELECT id FROM app_sessions
-                    WHERE ended_at IS NOT NULL
-                    ORDER BY started_at DESC, id ASC
-                    LIMIT ?
-                  );
-                """,
-                operation: "trim session count"
-            ) { statement in
-                try check(
-                    sqlite3_bind_int64(statement, 1, Int64(max(0, policy.maxCount))),
-                    operation: "bind session count"
-                )
-                try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "trim session count")
-            }
+            try pruneCompletedSessions(referenceDate: startedAt, policy: policy)
 
             try execute("COMMIT;", operation: "commit session transaction")
 
@@ -348,23 +315,72 @@ public actor SQLiteActivityStore: ActivityStoring, AppSessionStoring {
     public func finishSession(
         id: UUID,
         endedAt: Date,
-        reason: AppTerminationReason
+        reason: AppTerminationReason,
+        policy: AppSessionRetentionPolicy
+    ) throws {
+        try execute("BEGIN IMMEDIATE;", operation: "begin finish session transaction")
+        do {
+            try withStatement(
+                """
+                UPDATE app_sessions
+                SET ended_at = ?, termination_reason = ?
+                WHERE id = ? AND ended_at IS NULL;
+                """,
+                operation: "finish session"
+            ) { statement in
+                try check(
+                    sqlite3_bind_double(statement, 1, endedAt.timeIntervalSince1970),
+                    operation: "bind session end time"
+                )
+                try bind(reason.rawValue, at: 2, to: statement, operation: "bind termination reason")
+                try bind(id.uuidString, at: 3, to: statement, operation: "bind session id")
+                try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "finish session")
+            }
+            try pruneCompletedSessions(referenceDate: endedAt, policy: policy)
+            try execute("COMMIT;", operation: "commit finish session transaction")
+        } catch {
+            try? execute("ROLLBACK;", operation: "rollback finish session transaction")
+            throw error
+        }
+    }
+
+    private func pruneCompletedSessions(
+        referenceDate: Date,
+        policy: AppSessionRetentionPolicy
     ) throws {
         try withStatement(
-            """
-            UPDATE app_sessions
-            SET ended_at = ?, termination_reason = ?
-            WHERE id = ? AND ended_at IS NULL;
-            """,
-            operation: "finish session"
+            "DELETE FROM app_sessions WHERE ended_at IS NOT NULL AND started_at < ?;",
+            operation: "delete aged sessions"
         ) { statement in
             try check(
-                sqlite3_bind_double(statement, 1, endedAt.timeIntervalSince1970),
-                operation: "bind session end time"
+                sqlite3_bind_double(
+                    statement,
+                    1,
+                    referenceDate.timeIntervalSince1970 - policy.maxAge
+                ),
+                operation: "bind session age cutoff"
             )
-            try bind(reason.rawValue, at: 2, to: statement, operation: "bind termination reason")
-            try bind(id.uuidString, at: 3, to: statement, operation: "bind session id")
-            try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "finish session")
+            try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "delete aged sessions")
+        }
+
+        try withStatement(
+            """
+            DELETE FROM app_sessions
+            WHERE ended_at IS NOT NULL
+              AND id NOT IN (
+                SELECT id FROM app_sessions
+                WHERE ended_at IS NOT NULL
+                ORDER BY started_at DESC, id ASC
+                LIMIT ?
+              );
+            """,
+            operation: "trim session count"
+        ) { statement in
+            try check(
+                sqlite3_bind_int64(statement, 1, Int64(max(0, policy.maxCount))),
+                operation: "bind session count"
+            )
+            try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "trim session count")
         }
     }
 

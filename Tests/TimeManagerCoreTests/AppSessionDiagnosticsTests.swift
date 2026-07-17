@@ -86,6 +86,95 @@ final class AppSessionDiagnosticsTests: XCTestCase {
         XCTAssertEqual(loggedRecords, first.records.filter { $0.endedAt != nil })
     }
 
+    func testFinishPrunesToNewestCompletedLimitBeforeSynchronizingJSONL() async throws {
+        let store = try SQLiteActivityStore(path: ":memory:")
+        let seedPolicy = AppSessionRetentionPolicy(maxAge: .greatestFiniteMagnitude, maxCount: 1_000)
+        let retentionPolicy = AppSessionRetentionPolicy(maxAge: .greatestFiniteMagnitude, maxCount: 100)
+        let oldestID = UUID(uuidString: "00000000-0000-0000-0001-000000000000")!
+
+        for index in 0..<100 {
+            let id = index == 0
+                ? oldestID
+                : UUID(uuidString: String(format: "00000000-0000-0000-0001-%012d", index))!
+            let startedAt = Date(timeIntervalSince1970: TimeInterval(index))
+            _ = try await store.startSession(
+                id: id,
+                startedAt: startedAt,
+                appVersion: "1.0",
+                buildVersion: "1",
+                policy: seedPolicy
+            )
+            try await store.finishSession(
+                id: id,
+                endedAt: startedAt.addingTimeInterval(0.5),
+                reason: .systemTermination,
+                policy: seedPolicy
+            )
+        }
+
+        let log = RecordingSessionLogWriter()
+        let lifecycle = AppSessionLifecycle(
+            store: store,
+            logWriter: log,
+            appVersion: "1.0",
+            buildVersion: "2",
+            retentionPolicy: retentionPolicy
+        )
+        let currentID = UUID(uuidString: "00000000-0000-0000-0002-000000000000")!
+        _ = await lifecycle.start(id: currentID, at: Date(timeIntervalSince1970: 100))
+
+        let snapshot = await lifecycle.finish(
+            reason: .userQuit,
+            at: Date(timeIntervalSince1970: 101)
+        )
+        let loggedRecords = await log.lastRecords
+
+        XCTAssertEqual(snapshot.records.filter { $0.endedAt != nil }.count, 100)
+        XCTAssertEqual(loggedRecords.count, 100)
+        XCTAssertTrue(loggedRecords.contains { $0.id == currentID })
+        XCTAssertFalse(loggedRecords.contains { $0.id == oldestID })
+    }
+
+    func testFinishPrunesSessionThatAgesOutAfterStartBeforeSynchronizingJSONL() async throws {
+        let store = try SQLiteActivityStore(path: ":memory:")
+        let seedPolicy = AppSessionRetentionPolicy(maxAge: .greatestFiniteMagnitude, maxCount: 1_000)
+        let day: TimeInterval = 86_400
+        let agedID = UUID(uuidString: "00000000-0000-0000-0001-000000000001")!
+        _ = try await store.startSession(
+            id: agedID,
+            startedAt: Date(timeIntervalSince1970: 0),
+            appVersion: "1.0",
+            buildVersion: "1",
+            policy: seedPolicy
+        )
+        try await store.finishSession(
+            id: agedID,
+            endedAt: Date(timeIntervalSince1970: 1),
+            reason: .systemTermination,
+            policy: seedPolicy
+        )
+
+        let log = RecordingSessionLogWriter()
+        let lifecycle = AppSessionLifecycle(
+            store: store,
+            logWriter: log,
+            appVersion: "1.0",
+            buildVersion: "2",
+            retentionPolicy: AppSessionRetentionPolicy(maxAge: 10 * day, maxCount: 100)
+        )
+        let currentID = UUID(uuidString: "00000000-0000-0000-0002-000000000001")!
+        _ = await lifecycle.start(id: currentID, at: Date(timeIntervalSince1970: 10 * day))
+
+        let snapshot = await lifecycle.finish(
+            reason: .userQuit,
+            at: Date(timeIntervalSince1970: 10 * day + 1)
+        )
+        let loggedRecords = await log.lastRecords
+
+        XCTAssertEqual(snapshot.records.map(\.id), [currentID])
+        XCTAssertEqual(loggedRecords.map(\.id), [currentID])
+    }
+
     func testAcknowledgeWarningUpdatesSQLiteOnlyAndClearsWarning() async {
         let recovered = makeSession(reason: .abnormalInferred)
         let store = SessionMemoryStore(recoveredOnStart: recovered)
@@ -253,7 +342,12 @@ private actor SessionMemoryStore: AppSessionStoring {
         return AppSessionStartResult(current: current, recovered: recoveredOnStart)
     }
 
-    func finishSession(id: UUID, endedAt: Date, reason: AppTerminationReason) throws {
+    func finishSession(
+        id: UUID,
+        endedAt: Date,
+        reason: AppTerminationReason,
+        policy: AppSessionRetentionPolicy
+    ) throws {
         try checkFailure()
         finishCallCount += 1
         guard let index = records.firstIndex(where: { $0.id == id }), records[index].endedAt == nil else {

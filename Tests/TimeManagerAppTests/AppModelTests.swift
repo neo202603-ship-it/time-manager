@@ -824,7 +824,12 @@ private actor AppSessionMemoryStore: AppSessionStoring {
         return AppSessionStartResult(current: current, recovered: recoveredOnStart)
     }
 
-    func finishSession(id: UUID, endedAt: Date, reason: AppTerminationReason) throws {
+    func finishSession(
+        id: UUID,
+        endedAt: Date,
+        reason: AppTerminationReason,
+        policy: AppSessionRetentionPolicy
+    ) throws {
         try checkFailure()
         finishReasons.append(reason)
         finishProbe?.record(reason)

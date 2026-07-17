@@ -64,7 +64,12 @@ public protocol AppSessionStoring: Sendable {
         buildVersion: String,
         policy: AppSessionRetentionPolicy
     ) async throws -> AppSessionStartResult
-    func finishSession(id: UUID, endedAt: Date, reason: AppTerminationReason) async throws
+    func finishSession(
+        id: UUID,
+        endedAt: Date,
+        reason: AppTerminationReason,
+        policy: AppSessionRetentionPolicy
+    ) async throws
     func sessions() async throws -> [AppSessionRecord]
     func acknowledgeSession(id: UUID) async throws
     func deleteCompletedSessions() async throws
@@ -201,7 +206,12 @@ public actor AppSessionLifecycle {
         }
         finishAttempted = true
         do {
-            try await store.finishSession(id: currentSessionID, endedAt: at, reason: reason)
+            try await store.finishSession(
+                id: currentSessionID,
+                endedAt: at,
+                reason: reason,
+                policy: retentionPolicy
+            )
             return await refresh()
         } catch {
             return restrictedSnapshot
