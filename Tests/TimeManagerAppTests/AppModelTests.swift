@@ -5,6 +5,68 @@ import TimeManagerCore
 
 @MainActor
 final class AppModelTests: XCTestCase {
+    func testFirstRunSuggestsLoginItemUntilUserDeclinesOnce() async {
+        let loginItems = FakeLoginItemManager(status: .notRegistered)
+        let preferences = MemoryLoginItemPreferenceStore()
+        let model = makeModel(loginItems: loginItems, loginItemPreferences: preferences)
+
+        XCTAssertTrue(model.shouldSuggestLoginItem)
+
+        model.recordLoginItemSuggestionChoice(enabled: false)
+
+        XCTAssertFalse(model.shouldSuggestLoginItem)
+        XCTAssertEqual(preferences.recordedChoice, false)
+        await model.shutdown()
+    }
+
+    func testLoginItemChangeReadsActualStatusAndSanitizesFailure() async {
+        let loginItems = FakeLoginItemManager(
+            status: .notRegistered,
+            error: NSError(
+                domain: "test",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "/Users/private/path could not register"]
+            )
+        )
+        let model = makeModel(loginItems: loginItems)
+
+        let changed = model.setLoginItemEnabled(true)
+
+        XCTAssertFalse(changed)
+        XCTAssertEqual(model.loginItemStatus, .notRegistered)
+        XCTAssertEqual(model.operationErrorMessage, "로그인 시 실행 설정을 변경하지 못했습니다. 시스템 설정에서 로그인 항목을 확인해 주세요.")
+        XCTAssertFalse(model.operationErrorMessage?.contains("/Users/") == true)
+        await model.shutdown()
+    }
+
+    func testBrowserAccessRetryDoesNotReceiveOrPersistURLResult() async {
+        let browserAccess = FakeBrowserAccessRequester()
+        let model = makeModel(browserAccess: browserAccess)
+
+        let requested = await model.requestBrowserAccess()
+
+        XCTAssertTrue(requested)
+        XCTAssertEqual(browserAccess.requestCount, 1)
+        XCTAssertNil(model.operationErrorMessage)
+        await model.shutdown()
+    }
+
+    func testBrowserAccessRetryFailureIsNonblockingAndLocalized() async {
+        let browserAccess = FakeBrowserAccessRequester(error: NSError(
+            domain: "test",
+            code: 2,
+            userInfo: [NSLocalizedDescriptionKey: "https://private.example/account"]
+        ))
+        let model = makeModel(browserAccess: browserAccess)
+
+        let requested = await model.requestBrowserAccess()
+
+        XCTAssertFalse(requested)
+        XCTAssertEqual(model.operationErrorMessage, "브라우저 접근 권한을 확인하지 못했습니다. 시스템 설정의 자동화에서 권한을 확인해 주세요.")
+        XCTAssertFalse(model.operationErrorMessage?.contains("private.example") == true)
+        await model.shutdown()
+    }
+
     func testStartupLoadsPersistedStatisticsWithoutWaitingForLifecycleEvent() async {
         let expectedToday = summary(date: Date(timeIntervalSince1970: 1_000), productive: 600)
         let expectedWeek = [expectedToday]
@@ -195,6 +257,22 @@ final class AppModelTests: XCTestCase {
         )
     }
 
+    private func makeModel(
+        loginItems: any LoginItemManaging = FakeLoginItemManager(status: .notRegistered),
+        loginItemPreferences: any LoginItemPreferenceStoring = MemoryLoginItemPreferenceStore(),
+        browserAccess: any BrowserAccessRequesting = FakeBrowserAccessRequester()
+    ) -> AppModel {
+        AppModel(
+            monitor: makeMonitor(writer: AppMemoryWriter()),
+            calendar: utcCalendar,
+            loadStatistics: { _ in nil },
+            loginItems: loginItems,
+            loginItemPreferences: loginItemPreferences,
+            browserAccess: browserAccess,
+            installsLifecycleObservers: false
+        )
+    }
+
     private func eventually(condition: @escaping @MainActor () -> Bool) async {
         for _ in 0..<1_000 {
             if condition() { return }
@@ -212,6 +290,42 @@ final class AppModelTests: XCTestCase {
         activityTotals: [],
         timelineBuckets: []
     )
+}
+
+@MainActor
+private final class FakeLoginItemManager: LoginItemManaging {
+    var status: LoginItemStatus
+    private let error: Error?
+
+    init(status: LoginItemStatus, error: Error? = nil) {
+        self.status = status
+        self.error = error
+    }
+
+    func setEnabled(_ enabled: Bool) throws {
+        if let error { throw error }
+        status = enabled ? .enabled : .notRegistered
+    }
+}
+
+@MainActor
+private final class MemoryLoginItemPreferenceStore: LoginItemPreferenceStoring {
+    var recordedChoice: Bool?
+}
+
+@MainActor
+private final class FakeBrowserAccessRequester: BrowserAccessRequesting {
+    private(set) var requestCount = 0
+    private let error: Error?
+
+    init(error: Error? = nil) {
+        self.error = error
+    }
+
+    func requestAccess() async throws {
+        requestCount += 1
+        if let error { throw error }
+    }
 }
 
 private final class AppFakeClock: ActivityMonitorClock, @unchecked Sendable {

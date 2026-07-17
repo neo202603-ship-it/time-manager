@@ -12,6 +12,8 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var rules: [Rule] = []
     @Published public private(set) var appCategories: [String: ActivityCategory] = [:]
     @Published public private(set) var browserPermissionLimited = false
+    @Published public private(set) var loginItemStatus: LoginItemStatus
+    @Published public private(set) var shouldSuggestLoginItem: Bool
     @Published public private(set) var operationErrorMessage: String?
 
     private let monitor: ActivityMonitor
@@ -19,6 +21,9 @@ public final class AppModel: ObservableObject {
     private let upsertRule: @Sendable (Rule) async throws -> Void
     private let deleteRule: @Sendable (RuleScope, String) async throws -> Void
     private let deleteAllStoredActivity: @Sendable () async throws -> Void
+    private let loginItems: any LoginItemManaging
+    private let loginItemPreferences: any LoginItemPreferenceStoring
+    private let browserAccess: any BrowserAccessRequesting
     private let calendar: Calendar
     private var lifecycle: AppLifecycleCoordinator<ActivityMonitorState>?
 
@@ -87,6 +92,9 @@ public final class AppModel: ObservableObject {
         upsertRule: @escaping @Sendable (Rule) async throws -> Void = { _ in },
         deleteRule: @escaping @Sendable (RuleScope, String) async throws -> Void = { _, _ in },
         deleteAllActivity: @escaping @Sendable () async throws -> Void = {},
+        loginItems: any LoginItemManaging = LoginItemManager(),
+        loginItemPreferences: any LoginItemPreferenceStoring = UserDefaultsLoginItemPreferenceStore(),
+        browserAccess: any BrowserAccessRequesting = AppleScriptBrowserAccessRequester(),
         installsLifecycleObservers: Bool
     ) {
         self.monitor = monitor
@@ -95,6 +103,11 @@ public final class AppModel: ObservableObject {
         self.upsertRule = upsertRule
         self.deleteRule = deleteRule
         self.deleteAllStoredActivity = deleteAllActivity
+        self.loginItems = loginItems
+        self.loginItemPreferences = loginItemPreferences
+        self.browserAccess = browserAccess
+        loginItemStatus = loginItems.status
+        shouldSuggestLoginItem = loginItemPreferences.recordedChoice == nil && loginItems.status != .enabled
         today = Self.emptySummary(for: calendar.startOfDay(for: Date()))
         lifecycle = AppLifecycleCoordinator { [weak self] state in
             await self?.apply(state)
@@ -127,6 +140,42 @@ public final class AppModel: ObservableObject {
 
     public func resume() {
         Task { [monitor] in await monitor.resume() }
+    }
+
+    public func refreshLoginItemStatus() {
+        loginItemStatus = loginItems.status
+    }
+
+    @discardableResult
+    public func setLoginItemEnabled(_ enabled: Bool) -> Bool {
+        do {
+            try loginItems.setEnabled(enabled)
+            loginItemStatus = loginItems.status
+            operationErrorMessage = nil
+            return true
+        } catch {
+            loginItemStatus = loginItems.status
+            operationErrorMessage = "로그인 시 실행 설정을 변경하지 못했습니다. 시스템 설정에서 로그인 항목을 확인해 주세요."
+            return false
+        }
+    }
+
+    public func recordLoginItemSuggestionChoice(enabled: Bool) {
+        loginItemPreferences.recordedChoice = enabled
+        shouldSuggestLoginItem = false
+        if enabled { _ = setLoginItemEnabled(true) }
+    }
+
+    @discardableResult
+    public func requestBrowserAccess() async -> Bool {
+        do {
+            try await browserAccess.requestAccess()
+            operationErrorMessage = nil
+            return true
+        } catch {
+            operationErrorMessage = "브라우저 접근 권한을 확인하지 못했습니다. 시스템 설정의 자동화에서 권한을 확인해 주세요."
+            return false
+        }
     }
 
     @discardableResult

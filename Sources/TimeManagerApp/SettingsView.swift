@@ -1,4 +1,3 @@
-import ServiceManagement
 import SwiftUI
 
 struct SettingsView: View {
@@ -8,12 +7,15 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section("일반") {
-                LabeledContent("로그인 시 실행") {
+                Toggle("로그인 시 실행", isOn: Binding(
+                    get: { model.loginItemStatus == .enabled },
+                    set: { _ = model.setLoginItemEnabled($0) }
+                ))
+                LabeledContent("현재 상태") {
                     Label(loginItemStatus, systemImage: loginItemSymbol)
                 }
-                Text("로그인 항목 변경 기능은 다음 설정 단계에서 제공됩니다.")
+                Link("로그인 항목 시스템 설정 열기", destination: Self.loginItemsSettingsURL)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             Section("추적") {
@@ -28,6 +30,13 @@ struct SettingsView: View {
                     Label("브라우저 도메인 추적 사용 가능", systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green)
                 }
+                HStack {
+                    Button("브라우저 권한 다시 확인") {
+                        Task { await model.requestBrowserAccess() }
+                    }
+                    Link("자동화 시스템 설정 열기", destination: Self.automationSettingsURL)
+                }
+                .font(.caption)
             }
 
             Section("데이터") {
@@ -43,7 +52,14 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .padding(16)
         .frame(width: 520, height: 390)
-        .confirmationDialog("전체 활동 기록을 삭제할까요?", isPresented: $confirmsDeletion) {
+        .onAppear { model.refreshLoginItemStatus() }
+        .alert("로그인할 때 시간관리를 자동으로 실행할까요?", isPresented: suggestionBinding) {
+            Button("자동 실행 사용") { model.recordLoginItemSuggestionChoice(enabled: true) }
+            Button("사용 안 함", role: .cancel) { model.recordLoginItemSuggestionChoice(enabled: false) }
+        } message: {
+            Text("나중에 설정에서 언제든 변경할 수 있습니다.")
+        }
+        .confirmationDialog("모든 활동 기록을 삭제할까요? 분류 규칙은 유지됩니다.", isPresented: $confirmsDeletion) {
             Button("전체 기록 삭제", role: .destructive) {
                 Task { await model.deleteAllActivity() }
             }
@@ -54,16 +70,30 @@ struct SettingsView: View {
     }
 
     private var loginItemStatus: String {
-        switch SMAppService.mainApp.status {
+        switch model.loginItemStatus {
         case .enabled: "켜짐"
         case .requiresApproval: "승인 필요"
         case .notFound: "사용할 수 없음"
         case .notRegistered: "꺼짐"
-        @unknown default: "확인할 수 없음"
+        case .unknown: "확인할 수 없음"
         }
     }
 
     private var loginItemSymbol: String {
-        SMAppService.mainApp.status == .enabled ? "checkmark.circle.fill" : "circle"
+        model.loginItemStatus == .enabled ? "checkmark.circle.fill" : "circle"
     }
+
+    private var suggestionBinding: Binding<Bool> {
+        Binding(
+            get: { model.shouldSuggestLoginItem },
+            set: { if !$0 && model.shouldSuggestLoginItem { model.recordLoginItemSuggestionChoice(enabled: false) } }
+        )
+    }
+
+    private static let loginItemsSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+    )!
+    private static let automationSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
+    )!
 }

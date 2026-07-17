@@ -33,6 +33,19 @@ struct MenuBarView: View {
         .padding(16)
         .frame(width: 360)
         .background(Color(nsColor: .windowBackgroundColor))
+        .alert("로그인할 때 시간관리를 자동으로 실행할까요?", isPresented: suggestionBinding) {
+            Button("자동 실행 사용") { model.recordLoginItemSuggestionChoice(enabled: true) }
+            Button("사용 안 함", role: .cancel) { model.recordLoginItemSuggestionChoice(enabled: false) }
+        } message: {
+            Text("나중에 설정에서 언제든 변경할 수 있습니다.")
+        }
+    }
+
+    private var suggestionBinding: Binding<Bool> {
+        Binding(
+            get: { model.shouldSuggestLoginItem },
+            set: { if !$0 && model.shouldSuggestLoginItem { model.recordLoginItemSuggestionChoice(enabled: false) } }
+        )
     }
 
     private var trackingHeader: some View {
