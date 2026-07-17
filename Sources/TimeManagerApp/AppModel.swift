@@ -12,7 +12,7 @@ public final class AppModel: ObservableObject {
     @Published public private(set) var browserPermissionLimited = false
 
     private let monitor: ActivityMonitor
-    private let statisticsLoader: StatisticsLoader
+    private let loadStatistics: @Sendable (Date) async -> AppStatisticsSnapshot?
     private let calendar: Calendar
     private var lifecycle: AppLifecycleCoordinator<ActivityMonitorState>?
 
@@ -50,26 +50,41 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    init(
+    convenience init(
         monitor: ActivityMonitor,
         writer: RetryingActivityWriter,
         store: any ActivityStoring,
         statistics: StatisticsService,
         calendar: Calendar
     ) {
-        self.monitor = monitor
-        self.calendar = calendar
-        statisticsLoader = StatisticsLoader(
+        let loader = StatisticsLoader(
             writer: writer,
             store: store,
             statistics: statistics,
             calendar: calendar
         )
+        self.init(
+            monitor: monitor,
+            calendar: calendar,
+            loadStatistics: { await loader.load(now: $0) },
+            installsLifecycleObservers: true
+        )
+    }
+
+    init(
+        monitor: ActivityMonitor,
+        calendar: Calendar,
+        loadStatistics: @escaping @Sendable (Date) async -> AppStatisticsSnapshot?,
+        installsLifecycleObservers: Bool
+    ) {
+        self.monitor = monitor
+        self.calendar = calendar
+        self.loadStatistics = loadStatistics
         today = Self.emptySummary(for: calendar.startOfDay(for: Date()))
         lifecycle = AppLifecycleCoordinator { [weak self] state in
             await self?.apply(state)
         }
-        installLifecycleObservers()
+        if installsLifecycleObservers { installLifecycleObservers() }
     }
 
     deinit {
@@ -119,30 +134,34 @@ public final class AppModel: ObservableObject {
             await startupTask?.value
             await monitor.setStateHandler(nil)
             await lifecycle?.shutdown()
-            let stop = Task { await monitor.stop() }
-            stop.cancel()
-            await stop.value
+            await monitor.stop()
         }
         shutdownTask = task
         await task.value
     }
 
-    private func start() {
+    func start() {
         guard let lifecycle else { return }
         startupTask = Task { [weak self, monitor, lifecycle] in
             await monitor.setStateHandler { [lifecycle] state in
                 lifecycle.sendState(state)
             }
             await monitor.start()
+            self?.requestStatisticsRefresh(now: Date())
             await self?.scheduleMidnightBoundaries()
         }
     }
 
+    func waitForStartup() async {
+        await startupTask?.value
+        await lifecycle?.waitForRefreshes()
+    }
+
     private func requestStatisticsRefresh(now: Date) {
         guard let lifecycle else { return }
-        let loader = statisticsLoader
-        lifecycle.requestRefresh { [weak self, loader] in
-            guard let snapshot = await loader.load(now: now), !Task.isCancelled else { return }
+        let loadStatistics = loadStatistics
+        lifecycle.requestRefresh { [weak self, loadStatistics] in
+            guard let snapshot = await loadStatistics(now), !Task.isCancelled else { return }
             await self?.apply(snapshot)
         }
     }
@@ -153,7 +172,7 @@ public final class AppModel: ObservableObject {
         browserPermissionLimited = state.browserPermissionLimited
     }
 
-    private func apply(_ snapshot: StatisticsSnapshot) {
+    private func apply(_ snapshot: AppStatisticsSnapshot) {
         today = snapshot.today
         week = snapshot.week
     }
@@ -271,7 +290,7 @@ private struct ObserverRegistration: @unchecked Sendable {
     let token: NSObjectProtocol
 }
 
-private struct StatisticsSnapshot: Sendable {
+struct AppStatisticsSnapshot: Sendable {
     let today: DailySummary
     let week: [DailySummary]
 }
@@ -282,7 +301,7 @@ private struct StatisticsLoader: Sendable {
     let statistics: StatisticsService
     let calendar: Calendar
 
-    func load(now: Date) async -> StatisticsSnapshot? {
+    func load(now: Date) async -> AppStatisticsSnapshot? {
         guard !Task.isCancelled else { return nil }
         await writer.flush()
         guard !Task.isCancelled else { return nil }
@@ -296,7 +315,7 @@ private struct StatisticsLoader: Sendable {
             async let rules = store.rules()
             let (loadedIntervals, loadedRules) = try await (intervals, rules)
             guard !Task.isCancelled else { return nil }
-            return StatisticsSnapshot(
+            return AppStatisticsSnapshot(
                 today: statistics.today(now: now, intervals: loadedIntervals, rules: loadedRules),
                 week: statistics.week(endingAt: now, intervals: loadedIntervals, rules: loadedRules)
             )

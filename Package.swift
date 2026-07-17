@@ -16,6 +16,10 @@ let package = Package(
             dependencies: ["TimeManagerCore"],
             resources: [.process("Resources")]
         ),
-        .testTarget(name: "TimeManagerCoreTests", dependencies: ["TimeManagerCore"])
+        .testTarget(name: "TimeManagerCoreTests", dependencies: ["TimeManagerCore"]),
+        .testTarget(
+            name: "TimeManagerAppTests",
+            dependencies: ["TimeManagerApp", "TimeManagerCore"]
+        )
     ]
 )

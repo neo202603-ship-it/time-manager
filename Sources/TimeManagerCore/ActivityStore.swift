@@ -1,5 +1,38 @@
 import Foundation
 
+private final class FlushWaiter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var isCancelled = false
+    private var isCompleted = false
+
+    func register(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isCancelled, !isCompleted else { return false }
+        self.continuation = continuation
+        return true
+    }
+
+    func cancel() -> CheckedContinuation<Void, Never>? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isCompleted else { return nil }
+        isCancelled = true
+        defer { continuation = nil }
+        return continuation
+    }
+
+    func complete() -> CheckedContinuation<Void, Never>? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isCompleted else { return nil }
+        isCompleted = true
+        defer { continuation = nil }
+        return continuation
+    }
+}
+
 public protocol ActivityStoring: Sendable {
     func insert(_ interval: ActivityInterval) async throws
     func intervals(from: Date, to: Date) async throws -> [ActivityInterval]
@@ -16,8 +49,7 @@ public actor RetryingActivityWriter: ActivityIntervalWriting {
     private let capacity: Int
     private var queue: [ActivityInterval] = []
     private var worker: Task<Void, Never>?
-    private var flushWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
-    private var cancelledFlushes: Set<UUID> = []
+    private var flushWaiters: [UUID: FlushWaiter] = [:]
 
     public private(set) var droppedIntervalCount = 0
 
@@ -44,16 +76,22 @@ public actor RetryingActivityWriter: ActivityIntervalWriting {
     public func flush() async {
         guard worker != nil else { return }
         let id = UUID()
+        let waiter = FlushWaiter()
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                if worker == nil || cancelledFlushes.remove(id) != nil {
+                guard waiter.register(continuation) else {
                     continuation.resume()
-                } else {
-                    flushWaiters[id] = continuation
+                    return
                 }
+                guard worker != nil else {
+                    waiter.complete()?.resume()
+                    return
+                }
+                flushWaiters[id] = waiter
             }
         } onCancel: {
-            Task { await self.cancelFlush(id) }
+            waiter.cancel()?.resume()
+            Task { await self.removeFlushWaiter(id) }
         }
     }
 
@@ -71,7 +109,7 @@ public actor RetryingActivityWriter: ActivityIntervalWriting {
         worker = nil
         let waiters = Array(flushWaiters.values)
         flushWaiters.removeAll()
-        waiters.forEach { $0.resume() }
+        waiters.forEach { $0.complete()?.resume() }
     }
 
     private func trimQueueToCapacity() {
@@ -81,12 +119,8 @@ public actor RetryingActivityWriter: ActivityIntervalWriting {
         }
     }
 
-    private func cancelFlush(_ id: UUID) {
-        if let continuation = flushWaiters.removeValue(forKey: id) {
-            continuation.resume()
-        } else {
-            cancelledFlushes.insert(id)
-        }
+    private func removeFlushWaiter(_ id: UUID) {
+        flushWaiters.removeValue(forKey: id)
     }
 
 }
