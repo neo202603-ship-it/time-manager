@@ -15,7 +15,7 @@ public struct ActivityStoreError: Error, Equatable, CustomStringConvertible, Sen
     }
 }
 
-public actor SQLiteActivityStore: ActivityStoring {
+public actor SQLiteActivityStore: ActivityStoring, AppSessionStoring {
     private static let schema = """
     BEGIN;
     CREATE TABLE IF NOT EXISTS activity_intervals (
@@ -35,6 +35,19 @@ public actor SQLiteActivityStore: ActivityStoring {
       source TEXT NOT NULL,
       PRIMARY KEY(scope, value)
     );
+    CREATE TABLE IF NOT EXISTS app_sessions (
+      id TEXT PRIMARY KEY,
+      started_at REAL NOT NULL,
+      ended_at REAL,
+      termination_reason TEXT,
+      app_version TEXT NOT NULL,
+      build_version TEXT NOT NULL,
+      diagnostic_acknowledged INTEGER NOT NULL DEFAULT 0,
+      CHECK ((ended_at IS NULL AND termination_reason IS NULL)
+          OR (ended_at IS NOT NULL AND termination_reason IS NOT NULL))
+    );
+    CREATE INDEX IF NOT EXISTS app_sessions_started_idx
+      ON app_sessions(started_at DESC, id ASC);
     COMMIT;
     """
 
@@ -217,6 +230,242 @@ public actor SQLiteActivityStore: ActivityStoring {
         try withStatement("DELETE FROM activity_intervals;", operation: "delete activities") { statement in
             try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "delete activities")
         }
+    }
+
+    public func startSession(
+        id: UUID,
+        startedAt: Date,
+        appVersion: String,
+        buildVersion: String,
+        policy: AppSessionRetentionPolicy
+    ) throws -> AppSessionStartResult {
+        try execute("BEGIN IMMEDIATE;", operation: "begin session transaction")
+        do {
+            let openPredecessor = try newestOpenSession()
+            try withStatement(
+                """
+                UPDATE app_sessions
+                SET ended_at = ?, termination_reason = ?
+                WHERE ended_at IS NULL;
+                """,
+                operation: "recover open sessions"
+            ) { statement in
+                try check(
+                    sqlite3_bind_double(statement, 1, startedAt.timeIntervalSince1970),
+                    operation: "bind recovered end time"
+                )
+                try bind(
+                    AppTerminationReason.abnormalInferred.rawValue,
+                    at: 2,
+                    to: statement,
+                    operation: "bind recovered reason"
+                )
+                try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "recover open sessions")
+            }
+
+            try withStatement(
+                """
+                INSERT INTO app_sessions
+                  (id, started_at, app_version, build_version)
+                VALUES (?, ?, ?, ?);
+                """,
+                operation: "insert session"
+            ) { statement in
+                try bind(id.uuidString, at: 1, to: statement, operation: "bind session id")
+                try check(
+                    sqlite3_bind_double(statement, 2, startedAt.timeIntervalSince1970),
+                    operation: "bind session start time"
+                )
+                try bind(appVersion, at: 3, to: statement, operation: "bind app version")
+                try bind(buildVersion, at: 4, to: statement, operation: "bind build version")
+                try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "insert session")
+            }
+
+            try withStatement(
+                "DELETE FROM app_sessions WHERE ended_at IS NOT NULL AND started_at < ?;",
+                operation: "delete aged sessions"
+            ) { statement in
+                try check(
+                    sqlite3_bind_double(
+                        statement,
+                        1,
+                        startedAt.timeIntervalSince1970 - policy.maxAge
+                    ),
+                    operation: "bind session age cutoff"
+                )
+                try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "delete aged sessions")
+            }
+
+            try withStatement(
+                """
+                DELETE FROM app_sessions
+                WHERE ended_at IS NOT NULL
+                  AND id NOT IN (
+                    SELECT id FROM app_sessions
+                    WHERE ended_at IS NOT NULL
+                    ORDER BY started_at DESC, id ASC
+                    LIMIT ?
+                  );
+                """,
+                operation: "trim session count"
+            ) { statement in
+                try check(
+                    sqlite3_bind_int64(statement, 1, Int64(max(0, policy.maxCount))),
+                    operation: "bind session count"
+                )
+                try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "trim session count")
+            }
+
+            try execute("COMMIT;", operation: "commit session transaction")
+
+            let current = AppSessionRecord(
+                id: id,
+                startedAt: startedAt,
+                endedAt: nil,
+                terminationReason: nil,
+                appVersion: appVersion,
+                buildVersion: buildVersion,
+                diagnosticAcknowledged: false
+            )
+            let recovered = openPredecessor.map {
+                AppSessionRecord(
+                    id: $0.id,
+                    startedAt: $0.startedAt,
+                    endedAt: startedAt,
+                    terminationReason: .abnormalInferred,
+                    appVersion: $0.appVersion,
+                    buildVersion: $0.buildVersion,
+                    diagnosticAcknowledged: $0.diagnosticAcknowledged
+                )
+            }
+            return AppSessionStartResult(current: current, recovered: recovered)
+        } catch {
+            try? execute("ROLLBACK;", operation: "rollback session transaction")
+            throw error
+        }
+    }
+
+    public func finishSession(
+        id: UUID,
+        endedAt: Date,
+        reason: AppTerminationReason
+    ) throws {
+        try withStatement(
+            """
+            UPDATE app_sessions
+            SET ended_at = ?, termination_reason = ?
+            WHERE id = ? AND ended_at IS NULL;
+            """,
+            operation: "finish session"
+        ) { statement in
+            try check(
+                sqlite3_bind_double(statement, 1, endedAt.timeIntervalSince1970),
+                operation: "bind session end time"
+            )
+            try bind(reason.rawValue, at: 2, to: statement, operation: "bind termination reason")
+            try bind(id.uuidString, at: 3, to: statement, operation: "bind session id")
+            try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "finish session")
+        }
+    }
+
+    public func sessions() throws -> [AppSessionRecord] {
+        try withStatement(
+            """
+            SELECT id, started_at, ended_at, termination_reason,
+                   app_version, build_version, diagnostic_acknowledged
+            FROM app_sessions
+            ORDER BY started_at DESC, id ASC;
+            """,
+            operation: "query sessions"
+        ) { statement in
+            var result: [AppSessionRecord] = []
+            while true {
+                let code = sqlite3_step(statement)
+                if code == SQLITE_DONE { return result }
+                try check(code, expected: SQLITE_ROW, operation: "query sessions")
+                result.append(try decodeSession(from: statement))
+            }
+        }
+    }
+
+    public func acknowledgeSession(id: UUID) throws {
+        try withStatement(
+            "UPDATE app_sessions SET diagnostic_acknowledged = 1 WHERE id = ?;",
+            operation: "acknowledge session"
+        ) { statement in
+            try bind(id.uuidString, at: 1, to: statement, operation: "bind session id")
+            try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "acknowledge session")
+        }
+    }
+
+    public func deleteCompletedSessions() throws {
+        try withStatement(
+            "DELETE FROM app_sessions WHERE ended_at IS NOT NULL;",
+            operation: "delete completed sessions"
+        ) { statement in
+            try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "delete completed sessions")
+        }
+    }
+
+    private func newestOpenSession() throws -> AppSessionRecord? {
+        try withStatement(
+            """
+            SELECT id, started_at, ended_at, termination_reason,
+                   app_version, build_version, diagnostic_acknowledged
+            FROM app_sessions
+            WHERE ended_at IS NULL
+            ORDER BY started_at DESC, id ASC
+            LIMIT 1;
+            """,
+            operation: "query open session"
+        ) { statement in
+            let code = sqlite3_step(statement)
+            if code == SQLITE_DONE { return nil }
+            try check(code, expected: SQLITE_ROW, operation: "query open session")
+            return try decodeSession(from: statement)
+        }
+    }
+
+    private func decodeSession(from statement: OpaquePointer) throws -> AppSessionRecord {
+        guard let id = UUID(uuidString: try text(at: 0, from: statement, operation: "decode session")) else {
+            throw ActivityStoreError(code: SQLITE_CORRUPT, operation: "decode session")
+        }
+
+        let endedAt: Date?
+        if sqlite3_column_type(statement, 2) == SQLITE_NULL {
+            endedAt = nil
+        } else {
+            endedAt = Date(timeIntervalSince1970: sqlite3_column_double(statement, 2))
+        }
+
+        let terminationReason: AppTerminationReason?
+        if let rawReason = optionalText(at: 3, from: statement) {
+            guard let decodedReason = AppTerminationReason(rawValue: rawReason) else {
+                throw ActivityStoreError(code: SQLITE_CORRUPT, operation: "decode session")
+            }
+            terminationReason = decodedReason
+        } else {
+            terminationReason = nil
+        }
+
+        guard (endedAt == nil) == (terminationReason == nil) else {
+            throw ActivityStoreError(code: SQLITE_CORRUPT, operation: "decode session")
+        }
+
+        return AppSessionRecord(
+            id: id,
+            startedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 1)),
+            endedAt: endedAt,
+            terminationReason: terminationReason,
+            appVersion: try text(at: 4, from: statement, operation: "decode session"),
+            buildVersion: try text(at: 5, from: statement, operation: "decode session"),
+            diagnosticAcknowledged: sqlite3_column_int(statement, 6) != 0
+        )
+    }
+
+    private func execute(_ sql: String, operation: String) throws {
+        let code = sqlite3_exec(database, sql, nil, nil, nil)
+        try check(code, operation: operation)
     }
 
     private func withStatement<Result>(
