@@ -467,11 +467,10 @@ public final class AppModel: ObservableObject {
             forName: NSApplication.willTerminateNotification,
             object: nil,
             queue: .main
-        ) { [monitor, lifecycle, sessionLifecycle] _ in
+        ) { [monitor, sessionLifecycle] _ in
             let stopped = DispatchSemaphore(value: 0)
             Task.detached {
                 await monitor.setStateHandler(nil)
-                await lifecycle?.shutdown()
                 let flushed = await monitor.stop(flushTimeout: .seconds(3))
                 _ = await sessionLifecycle.finish(
                     reason: flushed ? .systemTermination : .persistenceDelayed

@@ -420,6 +420,33 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(finishReasons, [.persistenceDelayed])
     }
 
+    func testSystemTerminationFallbackDoesNotJoinRefreshWaitingOnMainActor() async {
+        let refresh = MainActorWaitingRefresh()
+        let finishProbe = EmergencyTerminationProbe()
+        let diagnostics = makeDiagnostics(finishProbe: finishProbe)
+        let model = AppModel(
+            monitor: makeMonitor(writer: AppMemoryWriter()),
+            calendar: utcCalendar,
+            loadStatistics: { _ in
+                await refresh.waitForMainActor()
+                return nil
+            },
+            sessionLifecycle: diagnostics.lifecycle,
+            installsLifecycleObservers: true
+        )
+        model.start()
+        await refresh.waitUntilStarted()
+        await refresh.releaseToMainActor()
+
+        let startedAt = ContinuousClock.now
+        NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+        let elapsed = ContinuousClock.now - startedAt
+
+        XCTAssertLessThan(elapsed, .seconds(1))
+        XCTAssertEqual(finishProbe.reasons, [.systemTermination])
+        await model.shutdown(reason: .systemTermination)
+    }
+
     func testRuleRowModelSynchronizesCandidateAndRollsBackRejectedSave() async {
         let original = RuleCandidate(
             scope: .app,
@@ -511,11 +538,13 @@ final class AppModelTests: XCTestCase {
     private func makeDiagnostics(
         recoveredOnStart: AppSessionRecord? = nil,
         shouldFail: Bool = false,
-        logWriteFails: Bool = false
+        logWriteFails: Bool = false,
+        finishProbe: EmergencyTerminationProbe? = nil
     ) -> AppDiagnosticsFixture {
         let store = AppSessionMemoryStore(
             recoveredOnStart: recoveredOnStart,
-            shouldFail: shouldFail
+            shouldFail: shouldFail,
+            finishProbe: finishProbe
         )
         return AppDiagnosticsFixture(
             lifecycle: AppSessionLifecycle(
@@ -734,12 +763,18 @@ private actor AppSessionMemoryStore: AppSessionStoring {
     private var records: [AppSessionRecord] = []
     private let recoveredOnStart: AppSessionRecord?
     private let shouldFail: Bool
+    private let finishProbe: EmergencyTerminationProbe?
     private(set) var acknowledgedIDs: [UUID] = []
     private(set) var finishReasons: [AppTerminationReason] = []
 
-    init(recoveredOnStart: AppSessionRecord?, shouldFail: Bool) {
+    init(
+        recoveredOnStart: AppSessionRecord?,
+        shouldFail: Bool,
+        finishProbe: EmergencyTerminationProbe? = nil
+    ) {
         self.recoveredOnStart = recoveredOnStart
         self.shouldFail = shouldFail
+        self.finishProbe = finishProbe
     }
 
     func startSession(
@@ -767,6 +802,7 @@ private actor AppSessionMemoryStore: AppSessionStoring {
     func finishSession(id: UUID, endedAt: Date, reason: AppTerminationReason) throws {
         try checkFailure()
         finishReasons.append(reason)
+        finishProbe?.record(reason)
         guard let index = records.firstIndex(where: { $0.id == id }), records[index].endedAt == nil else {
             return
         }
@@ -810,5 +846,38 @@ private actor AppSessionMemoryStore: AppSessionStoring {
 
     private func checkFailure() throws {
         if shouldFail { throw AppSessionStoreError.expected }
+    }
+}
+
+private actor MainActorWaitingRefresh {
+    private var started = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func waitForMainActor() async {
+        started = true
+        await withCheckedContinuation { continuation = $0 }
+        await MainActor.run {}
+    }
+
+    func waitUntilStarted() async {
+        while !started { await Task.yield() }
+    }
+
+    func releaseToMainActor() {
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+private final class EmergencyTerminationProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recordedReasons: [AppTerminationReason] = []
+
+    var reasons: [AppTerminationReason] {
+        lock.withLock { recordedReasons }
+    }
+
+    func record(_ reason: AppTerminationReason) {
+        lock.withLock { recordedReasons.append(reason) }
     }
 }
