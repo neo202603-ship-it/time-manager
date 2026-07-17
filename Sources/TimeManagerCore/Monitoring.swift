@@ -1,15 +1,61 @@
 import Foundation
 
 public protocol FrontmostAppProviding: Sendable {
-    func currentApp() async -> ActivityIdentity?
+    func currentApp() async throws -> ActivityIdentity?
 }
 
 public protocol IdleTimeProviding: Sendable {
-    func secondsSinceLastInput() -> TimeInterval
+    func secondsSinceLastInput() async throws -> TimeInterval
 }
 
 public protocol BrowserDomainProviding: Sendable {
-    func activeDomain(for bundleID: String) async -> String?
+    func activeDomain(for bundleID: String) async throws -> String?
+}
+
+public protocol ActivityIntervalWriting: Sendable {
+    func enqueue(_ interval: ActivityInterval) async
+    func flush() async
+}
+
+public struct ActivityMonitorInstant: Equatable, Sendable {
+    public let wall: Date
+    public let monotonic: TimeInterval
+
+    public init(wall: Date, monotonic: TimeInterval) {
+        self.wall = wall
+        self.monotonic = monotonic
+    }
+}
+
+public protocol ActivityMonitorClock: Sendable {
+    func now() -> ActivityMonitorInstant
+}
+
+public protocol ActivityMonitorSleeping: Sendable {
+    func sleep(for duration: Duration) async throws
+}
+
+public struct SystemActivityMonitorClock: ActivityMonitorClock {
+    private let startedAt = ContinuousClock.now
+
+    public init() {}
+
+    public func now() -> ActivityMonitorInstant {
+        let elapsed = startedAt.duration(to: .now).components
+        return ActivityMonitorInstant(
+            wall: Date(),
+            monotonic: TimeInterval(elapsed.seconds)
+                + TimeInterval(elapsed.attoseconds) / 1_000_000_000_000_000_000
+        )
+    }
+}
+
+public struct TaskActivityMonitorSleeper: ActivityMonitorSleeping {
+    public init() {}
+
+    public func sleep(for duration: Duration) async throws {
+        try await Task<Never, Never>.sleep(for: duration)
+    }
 }
 
 public enum DomainSanitizer {

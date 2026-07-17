@@ -11,7 +11,11 @@ let package = Package(
     targets: [
         .systemLibrary(name: "CSQLite", pkgConfig: "sqlite3"),
         .target(name: "TimeManagerCore", dependencies: ["CSQLite"]),
-        .executableTarget(name: "TimeManagerApp", dependencies: ["TimeManagerCore"]),
+        .executableTarget(
+            name: "TimeManagerApp",
+            dependencies: ["TimeManagerCore"],
+            resources: [.process("Resources")]
+        ),
         .testTarget(name: "TimeManagerCoreTests", dependencies: ["TimeManagerCore"])
     ]
 )

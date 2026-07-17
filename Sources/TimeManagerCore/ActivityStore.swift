@@ -8,7 +8,7 @@ public protocol ActivityStoring: Sendable {
     func deleteAllActivity() async throws
 }
 
-public actor RetryingActivityWriter {
+public actor RetryingActivityWriter: ActivityIntervalWriting {
     public typealias Sleep = @Sendable (Duration) async -> Void
 
     private let store: any ActivityStoring
@@ -37,6 +37,12 @@ public actor RetryingActivityWriter {
 
         guard worker == nil else { return }
         worker = Task { await processQueue() }
+    }
+
+    public func flush() async {
+        while let worker {
+            await worker.value
+        }
     }
 
     private func processQueue() async {

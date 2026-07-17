@@ -1,0 +1,272 @@
+import Foundation
+
+public struct ActivityMonitorState: Equatable, Sendable {
+    public let isTracking: Bool
+    public let currentActivity: ActivityIdentity?
+    public let browserPermissionLimited: Bool
+
+    public init(
+        isTracking: Bool,
+        currentActivity: ActivityIdentity?,
+        browserPermissionLimited: Bool
+    ) {
+        self.isTracking = isTracking
+        self.currentActivity = currentActivity
+        self.browserPermissionLimited = browserPermissionLimited
+    }
+}
+
+public struct ActivityMonitorFailure: Equatable, Sendable, CustomStringConvertible {
+    public enum Provider: String, Sendable {
+        case frontmostApp
+        case idleTime
+        case browserDomain
+    }
+
+    public let provider: Provider
+    public let errorType: String
+
+    public init(provider: Provider, errorType: String) {
+        self.provider = provider
+        self.errorType = errorType
+    }
+
+    public var description: String { "\(provider.rawValue):\(errorType)" }
+}
+
+public actor ActivityMonitor {
+    public typealias StateHandler = @Sendable (ActivityMonitorState) -> Void
+    public typealias FailureHandler = @Sendable (ActivityMonitorFailure) -> Void
+
+    private enum Mode {
+        case active
+        case paused
+        case sleeping
+        case stopped
+    }
+
+    private static let browserBundleIDs: Set<String> = [
+        "com.apple.Safari",
+        "com.google.Chrome"
+    ]
+
+    private let clock: any ActivityMonitorClock
+    private let frontmostApp: any FrontmostAppProviding
+    private let idleTime: any IdleTimeProviding
+    private let browserDomain: any BrowserDomainProviding
+    private let writer: any ActivityIntervalWriting
+    private let sleeper: any ActivityMonitorSleeping
+    private let pollInterval: Duration
+    private let failureHandler: FailureHandler?
+
+    private var machine: ActivitySessionMachine
+    private var mode: Mode = .active
+    private var loopTask: Task<Void, Never>?
+    private var loopID: UUID?
+    private var stateHandler: StateHandler?
+
+    public private(set) var state = ActivityMonitorState(
+        isTracking: false,
+        currentActivity: nil,
+        browserPermissionLimited: false
+    )
+    public private(set) var failures: [ActivityMonitorFailure] = []
+
+    public init(
+        clock: any ActivityMonitorClock = SystemActivityMonitorClock(),
+        frontmostApp: any FrontmostAppProviding,
+        idleTime: any IdleTimeProviding,
+        browserDomain: any BrowserDomainProviding,
+        writer: any ActivityIntervalWriting,
+        sleeper: any ActivityMonitorSleeping = TaskActivityMonitorSleeper(),
+        pollInterval: Duration = .seconds(5),
+        idleThreshold: TimeInterval = 300,
+        failureHandler: FailureHandler? = nil
+    ) {
+        self.clock = clock
+        self.frontmostApp = frontmostApp
+        self.idleTime = idleTime
+        self.browserDomain = browserDomain
+        self.writer = writer
+        self.sleeper = sleeper
+        self.pollInterval = pollInterval
+        self.machine = ActivitySessionMachine(idleThreshold: idleThreshold)
+        self.failureHandler = failureHandler
+    }
+
+    public func setStateHandler(_ handler: StateHandler?) {
+        stateHandler = handler
+        handler?(state)
+    }
+
+    public func start() {
+        guard loopTask == nil else { return }
+        mode = .active
+        publish(isTracking: true)
+
+        let id = UUID()
+        loopID = id
+        loopTask = Task { [weak self] in
+            await self?.runLoop(id: id)
+        }
+    }
+
+    public func tick() async {
+        guard mode == .active, !Task.isCancelled else { return }
+
+        let baseIdentity: ActivityIdentity?
+        do {
+            baseIdentity = try await frontmostApp.currentApp()
+        } catch is CancellationError {
+            return
+        } catch {
+            recordFailure(.frontmostApp, error: error)
+            return
+        }
+
+        guard mode == .active, !Task.isCancelled else { return }
+        guard let baseIdentity else {
+            publish(clearCurrentActivity: true, browserPermissionLimited: false)
+            return
+        }
+
+        var identity = baseIdentity
+        var browserLimited = false
+        if Self.browserBundleIDs.contains(baseIdentity.appBundleID) {
+            do {
+                let rawDomain = try await browserDomain.activeDomain(for: baseIdentity.appBundleID)
+                let domain = rawDomain.flatMap(Self.sanitizeDomain)
+                browserLimited = domain == nil
+                identity = ActivityIdentity(
+                    appBundleID: baseIdentity.appBundleID,
+                    appName: baseIdentity.appName,
+                    domain: domain
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                browserLimited = true
+                recordFailure(.browserDomain, error: error)
+            }
+        }
+
+        guard mode == .active, !Task.isCancelled else { return }
+        let lastInputAgo: TimeInterval
+        do {
+            lastInputAgo = try await idleTime.secondsSinceLastInput()
+        } catch is CancellationError {
+            return
+        } catch {
+            recordFailure(.idleTime, error: error)
+            return
+        }
+
+        guard mode == .active, !Task.isCancelled else { return }
+        publish(currentActivity: identity, browserPermissionLimited: browserLimited)
+        await emit(.observed(identity, lastInputAgo: max(0, lastInputAgo)))
+    }
+
+    public func pause() async {
+        guard mode == .active else { return }
+        mode = .paused
+        publish(isTracking: false, clearCurrentActivity: true)
+        await emit(.pause)
+    }
+
+    public func resume() {
+        guard mode == .paused else { return }
+        mode = .active
+        publish(isTracking: loopTask != nil)
+    }
+
+    public func handleSleep() async {
+        guard mode == .active else { return }
+        mode = .sleeping
+        publish(isTracking: false, clearCurrentActivity: true)
+        await emit(.sleep)
+    }
+
+    public func handleWake() {
+        guard mode == .sleeping else { return }
+        mode = .active
+        publish(isTracking: loopTask != nil)
+    }
+
+    public func handleDayBoundary() async {
+        guard mode == .active else { return }
+        await emit(.dayBoundary)
+    }
+
+    public func stop() async {
+        guard mode != .stopped || loopTask != nil else {
+            await writer.flush()
+            return
+        }
+
+        mode = .stopped
+        publish(isTracking: false, clearCurrentActivity: true)
+        let task = loopTask
+        loopTask = nil
+        loopID = nil
+        task?.cancel()
+        await emit(.terminate)
+        await writer.flush()
+        await task?.value
+    }
+
+    private func runLoop(id: UUID) async {
+        while !Task.isCancelled {
+            await tick()
+            do {
+                try await sleeper.sleep(for: pollInterval)
+            } catch is CancellationError {
+                break
+            } catch {
+                if Task.isCancelled { break }
+            }
+        }
+
+        if loopID == id {
+            loopTask = nil
+            loopID = nil
+            publish(isTracking: false)
+        }
+    }
+
+    private func emit(_ event: ActivitySessionEvent) async {
+        let instant = clock.now()
+        for interval in machine.handle(event, at: instant.monotonic, wallTime: instant.wall) {
+            await writer.enqueue(interval)
+        }
+    }
+
+    private func recordFailure(_ provider: ActivityMonitorFailure.Provider, error: Error) {
+        let failure = ActivityMonitorFailure(
+            provider: provider,
+            errorType: String(reflecting: type(of: error)).split(separator: ".").last.map(String.init) ?? "Error"
+        )
+        failures.append(failure)
+        if failures.count > 20 { failures.removeFirst(failures.count - 20) }
+        failureHandler?(failure)
+    }
+
+    private func publish(
+        isTracking: Bool? = nil,
+        currentActivity: ActivityIdentity? = nil,
+        clearCurrentActivity: Bool = false,
+        browserPermissionLimited: Bool? = nil
+    ) {
+        let next = ActivityMonitorState(
+            isTracking: isTracking ?? state.isTracking,
+            currentActivity: clearCurrentActivity ? nil : (currentActivity ?? state.currentActivity),
+            browserPermissionLimited: browserPermissionLimited ?? state.browserPermissionLimited
+        )
+        guard next != state else { return }
+        state = next
+        stateHandler?(next)
+    }
+
+    private static func sanitizeDomain(_ raw: String) -> String? {
+        DomainSanitizer.domain(from: raw) ?? DomainSanitizer.domain(from: "https://\(raw)")
+    }
+}

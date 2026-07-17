@@ -1,0 +1,11 @@
+[
+  {"scope":"app","value":"com.openai.codex","category":"productive","source":"bundled"},
+  {"scope":"app","value":"com.apple.dt.Xcode","category":"productive","source":"bundled"},
+  {"scope":"app","value":"com.apple.Terminal","category":"productive","source":"bundled"},
+  {"scope":"app","value":"com.microsoft.VSCode","category":"productive","source":"bundled"},
+  {"scope":"domain","value":"github.com","category":"productive","source":"bundled"},
+  {"scope":"domain","value":"youtube.com","category":"unproductive","source":"bundled"},
+  {"scope":"domain","value":"netflix.com","category":"unproductive","source":"bundled"},
+  {"scope":"domain","value":"instagram.com","category":"unproductive","source":"bundled"},
+  {"scope":"domain","value":"tiktok.com","category":"unproductive","source":"bundled"}
+]
