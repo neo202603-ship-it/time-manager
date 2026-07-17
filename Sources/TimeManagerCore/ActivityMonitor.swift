@@ -42,6 +42,7 @@ public actor ActivityMonitor {
         case active
         case paused
         case sleeping
+        case stopping
         case stopped
     }
 
@@ -64,6 +65,8 @@ public actor ActivityMonitor {
     private var loopTask: Task<Void, Never>?
     private var loopID: UUID?
     private var stateHandler: StateHandler?
+    private var isTicking = false
+    private var stopWaiters: [CheckedContinuation<Void, Never>] = []
 
     public private(set) var state = ActivityMonitorState(
         isTracking: false,
@@ -100,7 +103,7 @@ public actor ActivityMonitor {
     }
 
     public func start() {
-        guard loopTask == nil else { return }
+        guard loopTask == nil, mode != .stopping, mode != .stopped else { return }
         mode = .active
         publish(isTracking: true)
 
@@ -112,7 +115,9 @@ public actor ActivityMonitor {
     }
 
     public func tick() async {
-        guard mode == .active, !Task.isCancelled else { return }
+        guard mode == .active, !Task.isCancelled, !isTicking else { return }
+        isTicking = true
+        defer { isTicking = false }
 
         let baseIdentity: ActivityIdentity?
         do {
@@ -171,6 +176,7 @@ public actor ActivityMonitor {
         mode = .paused
         publish(isTracking: false, clearCurrentActivity: true)
         await emit(.pause)
+        await writer.flush()
     }
 
     public func resume() {
@@ -184,6 +190,7 @@ public actor ActivityMonitor {
         mode = .sleeping
         publish(isTracking: false, clearCurrentActivity: true)
         await emit(.sleep)
+        await writer.flush()
     }
 
     public func handleWake() {
@@ -192,26 +199,40 @@ public actor ActivityMonitor {
         publish(isTracking: loopTask != nil)
     }
 
-    public func handleDayBoundary() async {
+    public func handleDayBoundary(at boundary: Date) async {
         guard mode == .active else { return }
-        await emit(.dayBoundary)
+        let observed = clock.now()
+        let projectedMonotonic = observed.monotonic + boundary.timeIntervalSince(observed.wall)
+        await emit(
+            .dayBoundary,
+            at: ActivityMonitorInstant(wall: boundary, monotonic: projectedMonotonic)
+        )
+        await writer.flush()
     }
 
     public func stop() async {
-        guard mode != .stopped || loopTask != nil else {
+        if mode == .stopping {
+            await withCheckedContinuation { stopWaiters.append($0) }
+            return
+        }
+        guard mode != .stopped else {
             await writer.flush()
             return
         }
 
-        mode = .stopped
+        mode = .stopping
         publish(isTracking: false, clearCurrentActivity: true)
         let task = loopTask
-        loopTask = nil
-        loopID = nil
         task?.cancel()
         await emit(.terminate)
         await writer.flush()
         await task?.value
+        loopTask = nil
+        loopID = nil
+        mode = .stopped
+        let waiters = stopWaiters
+        stopWaiters.removeAll()
+        waiters.forEach { $0.resume() }
     }
 
     private func runLoop(id: UUID) async {
@@ -233,8 +254,11 @@ public actor ActivityMonitor {
         }
     }
 
-    private func emit(_ event: ActivitySessionEvent) async {
-        let instant = clock.now()
+    private func emit(
+        _ event: ActivitySessionEvent,
+        at instant: ActivityMonitorInstant? = nil
+    ) async {
+        let instant = instant ?? clock.now()
         for interval in machine.handle(event, at: instant.monotonic, wallTime: instant.wall) {
             await writer.enqueue(interval)
         }

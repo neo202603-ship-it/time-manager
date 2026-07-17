@@ -16,6 +16,9 @@ public final class AppModel: ObservableObject {
     private let store: any ActivityStoring
     private let statistics: StatisticsService
     private let calendar: Calendar
+    private let refreshCoordinator = SerializedRefreshCoordinator()
+    private let latestState = LatestMonitorState()
+    private let midnightGeneration = GenerationGate()
 
     private var observerTokens: [ObserverRegistration] = []
     private var startupTask: Task<Void, Never>?
@@ -70,11 +73,16 @@ public final class AppModel: ObservableObject {
     deinit {
         startupTask?.cancel()
         midnightTask?.cancel()
+        midnightGeneration.invalidate()
         for observer in observerTokens {
             observer.center.removeObserver(observer.token)
         }
         let monitor = monitor
-        Task { await monitor.stop() }
+        let refreshCoordinator = refreshCoordinator
+        Task {
+            await refreshCoordinator.cancelAndWait()
+            await monitor.stop()
+        }
     }
 
     public func pause() {
@@ -89,6 +97,11 @@ public final class AppModel: ObservableObject {
     }
 
     public func refreshStatistics(now: Date = Date()) async {
+        enqueueStatisticsRefresh(now: now)
+        await refreshCoordinator.waitUntilIdle()
+    }
+
+    private func performStatisticsRefresh(now: Date) async {
         do {
             await writer.flush()
             let dayStart = calendar.startOfDay(for: now)
@@ -107,17 +120,29 @@ public final class AppModel: ObservableObject {
     }
 
     private func start() {
+        let refreshCoordinator = refreshCoordinator
+        let latestState = latestState
         startupTask = Task { [weak self, monitor] in
-            await monitor.setStateHandler { [weak self] state in
-                Task { @MainActor [weak self] in
-                    self?.apply(state)
-                    await self?.refreshStatistics()
+            await monitor.setStateHandler { [weak self, refreshCoordinator, latestState] state in
+                latestState.set(state)
+                refreshCoordinator.request { [weak self, latestState] in
+                    guard let self else { return }
+                    await self.apply(latestState.value)
+                    await self.performStatisticsRefresh(now: Date())
                 }
             }
             await monitor.start()
-            await self?.refreshStatistics()
         }
         scheduleMidnightBoundaries()
+    }
+
+    private func enqueueStatisticsRefresh(now: Date) {
+        let latestState = latestState
+        refreshCoordinator.request { [weak self, latestState] in
+            guard let self else { return }
+            await self.apply(latestState.value)
+            await self.performStatisticsRefresh(now: now)
+        }
     }
 
     private func apply(_ state: ActivityMonitorState) {
@@ -154,10 +179,11 @@ public final class AppModel: ObservableObject {
             forName: NSApplication.willTerminateNotification,
             object: nil,
             queue: .main
-        ) { [monitor] _ in
+        ) { [monitor, refreshCoordinator] _ in
             let stopped = DispatchSemaphore(value: 0)
             Task.detached {
                 await monitor.stop()
+                await refreshCoordinator.cancelAndWait()
                 stopped.signal()
             }
             _ = stopped.wait(timeout: .now() + 5)
@@ -166,8 +192,9 @@ public final class AppModel: ObservableObject {
     }
 
     private func scheduleMidnightBoundaries() {
+        let generation = midnightGeneration.begin()
         midnightTask?.cancel()
-        midnightTask = Task { [weak self, monitor, calendar] in
+        midnightTask = Task { [weak self, monitor, calendar, midnightGeneration] in
             while !Task.isCancelled {
                 let now = Date()
                 guard let midnight = calendar.nextDate(
@@ -181,8 +208,9 @@ public final class AppModel: ObservableObject {
                 } catch {
                     return
                 }
-                guard !Task.isCancelled else { return }
-                await monitor.handleDayBoundary()
+                guard !Task.isCancelled, midnightGeneration.isCurrent(generation) else { return }
+                await monitor.handleDayBoundary(at: midnight)
+                guard midnightGeneration.isCurrent(generation) else { return }
                 await self?.refreshStatistics(now: midnight)
             }
         }
@@ -226,4 +254,19 @@ public final class AppModel: ObservableObject {
 private struct ObserverRegistration: @unchecked Sendable {
     let center: NotificationCenter
     let token: NSObjectProtocol
+}
+
+private final class LatestMonitorState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var state = ActivityMonitorState(
+        isTracking: false,
+        currentActivity: nil,
+        browserPermissionLimited: false
+    )
+
+    var value: ActivityMonitorState { lock.withLock { state } }
+
+    func set(_ state: ActivityMonitorState) {
+        lock.withLock { self.state = state }
+    }
 }
