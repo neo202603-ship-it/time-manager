@@ -70,6 +70,26 @@ final class ActivitySessionTests: XCTestCase {
         XCTAssertEqual(resumed[0].start, .init(timeIntervalSince1970: 2_306))
     }
 
+    func testIdleDurationUsesMonotonicTimeAcrossForwardWallClockJump() {
+        var machine = ActivitySessionMachine(idleThreshold: 300)
+        _ = machine.handle(
+            .observed(codex, lastInputAgo: 0),
+            at: 100,
+            wallTime: .init(timeIntervalSince1970: 2_500)
+        )
+
+        let closed = machine.handle(
+            .observed(codex, lastInputAgo: 300),
+            at: 500,
+            wallTime: .init(timeIntervalSince1970: 20_000)
+        )
+
+        XCTAssertEqual(closed.count, 1)
+        XCTAssertEqual(closed[0].start, .init(timeIntervalSince1970: 2_500))
+        XCTAssertEqual(closed[0].end, .init(timeIntervalSince1970: 2_600))
+        XCTAssertEqual(closed[0].duration, 100, accuracy: 0.001)
+    }
+
     func testRepeatedObservationOfSameIdentityDoesNotSplitInterval() {
         var machine = ActivitySessionMachine(idleThreshold: 300)
         _ = machine.handle(
@@ -113,6 +133,33 @@ final class ActivitySessionTests: XCTestCase {
         XCTAssertEqual(closed.count, 1)
         XCTAssertEqual(closed[0].end, .init(timeIntervalSince1970: 3_510))
         XCTAssertEqual(closed[0].duration, 10, accuracy: 0.001)
+    }
+
+    func testBackwardWallClockIdentityChangeDoesNotOverlapSuccessor() {
+        var machine = ActivitySessionMachine(idleThreshold: 300)
+        _ = machine.handle(
+            .observed(codex, lastInputAgo: 0),
+            at: 100,
+            wallTime: .init(timeIntervalSince1970: 3_800)
+        )
+
+        let predecessor = machine.handle(
+            .observed(youtube, lastInputAgo: 0),
+            at: 110,
+            wallTime: .init(timeIntervalSince1970: 3_000)
+        )
+        let successor = machine.handle(
+            .terminate,
+            at: 120,
+            wallTime: .init(timeIntervalSince1970: 3_010)
+        )
+
+        XCTAssertEqual(predecessor.count, 1)
+        XCTAssertEqual(successor.count, 1)
+        XCTAssertEqual(predecessor[0].end, .init(timeIntervalSince1970: 3_810))
+        XCTAssertEqual(successor[0].start, predecessor[0].end)
+        XCTAssertLessThanOrEqual(predecessor[0].end, successor[0].start)
+        XCTAssertEqual(successor[0].duration, 10, accuracy: 0.001)
     }
 
     func testPauseSleepAndTerminateCloseAndClearOpenInterval() {

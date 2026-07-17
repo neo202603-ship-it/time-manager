@@ -53,7 +53,10 @@ public struct ActivitySessionMachine: Sendable {
         switch event {
         case let .observed(identity, lastInputAgo):
             if lastInputAgo >= idleThreshold {
-                return closeForIdle(lastInputAgo: lastInputAgo, wallTime: wallTime)
+                return closeForIdle(
+                    at: monotonicTime,
+                    lastInputAgo: lastInputAgo
+                )
             }
 
             guard let current = openInterval else {
@@ -66,7 +69,8 @@ public struct ActivitySessionMachine: Sendable {
             }
 
             let closed = close(at: monotonicTime)
-            open(identity: identity, at: monotonicTime, wallTime: wallTime)
+            let successorStart = closed.map { max(wallTime, $0.end) } ?? wallTime
+            open(identity: identity, at: monotonicTime, wallTime: successorStart)
             return closed.map { [$0] } ?? []
 
         case .pause, .sleep, .terminate:
@@ -120,16 +124,19 @@ public struct ActivitySessionMachine: Sendable {
     }
 
     private mutating func closeForIdle(
-        lastInputAgo: TimeInterval,
-        wallTime: Date
+        at monotonicTime: TimeInterval,
+        lastInputAgo: TimeInterval
     ) -> [ActivityInterval] {
         guard let current = openInterval else {
             return []
         }
 
         openInterval = nil
-        let lastInputTime = wallTime.addingTimeInterval(-lastInputAgo)
-        let end = max(lastInputTime, current.wallStart)
+        let retainedDuration = max(
+            0,
+            monotonicTime - current.monotonicStart - lastInputAgo
+        )
+        let end = current.wallStart.addingTimeInterval(retainedDuration)
         return [
             ActivityInterval(identity: current.identity, start: current.wallStart, end: end)
         ]
