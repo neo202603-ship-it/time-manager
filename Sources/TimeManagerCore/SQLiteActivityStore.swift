@@ -349,7 +349,7 @@ public actor SQLiteActivityStore: ActivityStoring, AppSessionStoring {
         policy: AppSessionRetentionPolicy
     ) throws {
         try withStatement(
-            "DELETE FROM app_sessions WHERE ended_at IS NOT NULL AND started_at < ?;",
+            "DELETE FROM app_sessions WHERE ended_at IS NOT NULL AND ended_at < ?;",
             operation: "delete aged sessions"
         ) { statement in
             try check(
@@ -370,7 +370,7 @@ public actor SQLiteActivityStore: ActivityStoring, AppSessionStoring {
               AND id NOT IN (
                 SELECT id FROM app_sessions
                 WHERE ended_at IS NOT NULL
-                ORDER BY started_at DESC, id ASC
+                ORDER BY ended_at DESC, id ASC
                 LIMIT ?
               );
             """,
@@ -381,6 +381,22 @@ public actor SQLiteActivityStore: ActivityStoring, AppSessionStoring {
                 operation: "bind session count"
             )
             try check(sqlite3_step(statement), expected: SQLITE_DONE, operation: "trim session count")
+        }
+    }
+
+    public func pruneSessions(
+        referenceDate: Date,
+        policy: AppSessionRetentionPolicy
+    ) throws -> [AppSessionRecord] {
+        try execute("BEGIN IMMEDIATE;", operation: "begin prune sessions transaction")
+        do {
+            try pruneCompletedSessions(referenceDate: referenceDate, policy: policy)
+            let snapshot = try sessions()
+            try execute("COMMIT;", operation: "commit prune sessions transaction")
+            return snapshot
+        } catch {
+            try? execute("ROLLBACK;", operation: "rollback prune sessions transaction")
+            throw error
         }
     }
 

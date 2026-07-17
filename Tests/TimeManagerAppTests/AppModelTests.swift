@@ -213,6 +213,63 @@ final class AppModelTests: XCTestCase {
         await model.shutdown(reason: .systemTermination)
     }
 
+    func testMidnightBoundaryPrunesDiagnosticsAndPublishesSynchronizedSnapshot() async {
+        let day: TimeInterval = 86_400
+        let aged = AppSessionRecord(
+            id: UUID(),
+            startedAt: Date(timeIntervalSince1970: 0),
+            endedAt: Date(timeIntervalSince1970: day),
+            terminationReason: .systemTermination,
+            appVersion: "0.9",
+            buildVersion: "9",
+            diagnosticAcknowledged: false
+        )
+        let diagnostics = makeDiagnostics(initialRecords: [aged])
+        let model = makeModel(sessionLifecycle: diagnostics.lifecycle)
+        model.start()
+        await model.waitForStartup()
+        XCTAssertTrue(model.sessionHistory.contains { $0.id == aged.id })
+        let midnight = Date(timeIntervalSince1970: 40 * day)
+
+        await model.handleMidnightBoundary(at: midnight)
+
+        XCTAssertFalse(model.sessionHistory.contains { $0.id == aged.id })
+        let pruneReferenceDates = await diagnostics.store.pruneReferenceDates
+        let synchronizedRecords = await diagnostics.log.lastRecords
+        XCTAssertEqual(pruneReferenceDates, [midnight])
+        XCTAssertFalse(synchronizedRecords.contains { $0.id == aged.id })
+        await model.shutdown(reason: .systemTermination)
+    }
+
+    func testSettingsDiagnosticPresentationIncludesBothTimesAndAccurateStorageStatus() {
+        let session = AppSessionRecord(
+            id: UUID(),
+            startedAt: Date(timeIntervalSince1970: 1_000),
+            endedAt: Date(timeIntervalSince1970: 2_000),
+            terminationReason: .userQuit,
+            appVersion: "1.0",
+            buildVersion: "10",
+            diagnosticAcknowledged: false
+        )
+
+        let accessibilityLabel = SettingsView.sessionAccessibilityLabel(for: session)
+        XCTAssertTrue(accessibilityLabel.contains("시작"))
+        XCTAssertTrue(accessibilityLabel.contains(session.startedAt.formatted(date: .long, time: .shortened)))
+        XCTAssertTrue(accessibilityLabel.contains("종료"))
+        XCTAssertTrue(accessibilityLabel.contains(session.endedAt!.formatted(date: .long, time: .shortened)))
+        XCTAssertTrue(SettingsView.sessionStartText(for: session).contains(
+            session.startedAt.formatted(date: .numeric, time: .shortened)
+        ))
+        XCTAssertTrue(SettingsView.sessionEndText(for: session).contains(
+            session.endedAt!.formatted(date: .numeric, time: .shortened)
+        ))
+        XCTAssertEqual(SettingsView.diagnosticStorageStatus(message: nil), "정상")
+        XCTAssertEqual(
+            SettingsView.diagnosticStorageStatus(message: "진단 로그 파일을 갱신하지 못했습니다."),
+            "제한됨"
+        )
+    }
+
     func testVisibleStatisticsAdvanceForOpenIntervalWithoutPersistenceOrDoubleCount() async throws {
         let path = "/tmp/time-manager-open-\(UUID().uuidString).sqlite3"
         defer { try? FileManager.default.removeItem(atPath: path) }
@@ -562,23 +619,27 @@ final class AppModelTests: XCTestCase {
 
     private func makeDiagnostics(
         recoveredOnStart: AppSessionRecord? = nil,
+        initialRecords: [AppSessionRecord] = [],
         shouldFail: Bool = false,
         logWriteFails: Bool = false,
         finishProbe: EmergencyTerminationProbe? = nil
     ) -> AppDiagnosticsFixture {
         let store = AppSessionMemoryStore(
+            initialRecords: initialRecords,
             recoveredOnStart: recoveredOnStart,
             shouldFail: shouldFail,
             finishProbe: finishProbe
         )
+        let log = AppSessionLogWriter(shouldFail: logWriteFails)
         return AppDiagnosticsFixture(
             lifecycle: AppSessionLifecycle(
                 store: store,
-                logWriter: AppSessionLogWriter(shouldFail: logWriteFails),
+                logWriter: log,
                 appVersion: "1.0",
                 buildVersion: "10"
             ),
-            store: store
+            store: store,
+            log: log
         )
     }
 
@@ -766,6 +827,7 @@ private actor AppMutationRecorder {
 private struct AppDiagnosticsFixture {
     let lifecycle: AppSessionLifecycle
     let store: AppSessionMemoryStore
+    let log: AppSessionLogWriter
 }
 
 private enum AppSessionStoreError: Error {
@@ -774,6 +836,7 @@ private enum AppSessionStoreError: Error {
 
 private actor AppSessionLogWriter: SessionDiagnosticLogWriting {
     private let shouldFail: Bool
+    private(set) var lastRecords: [AppSessionRecord] = []
 
     init(shouldFail: Bool) {
         self.shouldFail = shouldFail
@@ -781,22 +844,26 @@ private actor AppSessionLogWriter: SessionDiagnosticLogWriting {
 
     func synchronize(records: [AppSessionRecord]) throws {
         if shouldFail { throw AppSessionStoreError.expected }
+        lastRecords = records
     }
 }
 
 private actor AppSessionMemoryStore: AppSessionStoring {
-    private var records: [AppSessionRecord] = []
+    private var records: [AppSessionRecord]
     private let recoveredOnStart: AppSessionRecord?
     private let shouldFail: Bool
     private let finishProbe: EmergencyTerminationProbe?
     private(set) var acknowledgedIDs: [UUID] = []
     private(set) var finishReasons: [AppTerminationReason] = []
+    private(set) var pruneReferenceDates: [Date] = []
 
     init(
+        initialRecords: [AppSessionRecord] = [],
         recoveredOnStart: AppSessionRecord?,
         shouldFail: Bool,
         finishProbe: EmergencyTerminationProbe? = nil
     ) {
+        self.records = initialRecords
         self.recoveredOnStart = recoveredOnStart
         self.shouldFail = shouldFail
         self.finishProbe = finishProbe
@@ -850,6 +917,17 @@ private actor AppSessionMemoryStore: AppSessionStoring {
 
     func sessions() throws -> [AppSessionRecord] {
         try checkFailure()
+        return records
+    }
+
+    func pruneSessions(
+        referenceDate: Date,
+        policy: AppSessionRetentionPolicy
+    ) throws -> [AppSessionRecord] {
+        try checkFailure()
+        pruneReferenceDates.append(referenceDate)
+        let cutoff = referenceDate.addingTimeInterval(-policy.maxAge)
+        records.removeAll { ($0.endedAt ?? .distantFuture) < cutoff }
         return records
     }
 

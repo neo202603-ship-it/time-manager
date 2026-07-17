@@ -48,6 +48,15 @@ struct SettingsView: View {
             }
 
             Section("종료 진단") {
+                LabeledContent("저장 상태") {
+                    Label(
+                        Self.diagnosticStorageStatus(message: model.sessionDiagnosticMessage),
+                        systemImage: model.sessionDiagnosticMessage == nil
+                            ? "checkmark.circle.fill"
+                            : "exclamationmark.triangle.fill"
+                    )
+                    .foregroundStyle(model.sessionDiagnosticMessage == nil ? .green : .orange)
+                }
                 if let message = model.sessionDiagnosticMessage {
                     Text(message)
                         .foregroundStyle(.orange)
@@ -59,26 +68,25 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(completedSessions) { session in
-                        if let endedAt = session.endedAt,
-                           let reason = session.terminationReason {
+                        if session.endedAt != nil, let reason = session.terminationReason {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack {
                                     Text(AppSessionPresentation.title(for: reason))
                                         .font(.body.weight(.medium))
                                     Spacer()
-                                    Text(endedAt, format: .dateTime.year().month().day().hour().minute())
-                                        .foregroundStyle(.secondary)
                                 }
+                                Text(Self.sessionStartText(for: session))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(Self.sessionEndText(for: session))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                                 Text("버전 \(session.appVersion) (\(session.buildVersion))")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                             .accessibilityElement(children: .combine)
-                            .accessibilityLabel(
-                                "\(AppSessionPresentation.accessibilityLabel(for: reason)), "
-                                    + "\(endedAt.formatted(date: .long, time: .shortened)), "
-                                    + "버전 \(session.appVersion), 빌드 \(session.buildVersion)"
-                            )
+                            .accessibilityLabel(Self.sessionAccessibilityLabel(for: session))
                         }
                     }
                 }
@@ -133,6 +141,29 @@ struct SettingsView: View {
         model.sessionHistory
             .filter { $0.endedAt != nil && $0.terminationReason != nil }
             .sorted { ($0.endedAt ?? .distantPast) > ($1.endedAt ?? .distantPast) }
+    }
+
+    static func diagnosticStorageStatus(message: String?) -> String {
+        message == nil ? "정상" : "제한됨"
+    }
+
+    static func sessionStartText(for session: AppSessionRecord) -> String {
+        "시작 \(session.startedAt.formatted(date: .numeric, time: .shortened))"
+    }
+
+    static func sessionEndText(for session: AppSessionRecord) -> String {
+        guard let endedAt = session.endedAt else { return "종료 시각 없음" }
+        return "종료 \(endedAt.formatted(date: .numeric, time: .shortened))"
+    }
+
+    static func sessionAccessibilityLabel(for session: AppSessionRecord) -> String {
+        guard let endedAt = session.endedAt, let reason = session.terminationReason else {
+            return "진행 중인 종료 진단 세션"
+        }
+        return "\(AppSessionPresentation.accessibilityLabel(for: reason)), "
+            + "시작 \(session.startedAt.formatted(date: .long, time: .shortened)), "
+            + "종료 \(endedAt.formatted(date: .long, time: .shortened)), "
+            + "버전 \(session.appVersion), 빌드 \(session.buildVersion)"
     }
 
     private var loginItemStatus: String {

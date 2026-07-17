@@ -70,6 +70,10 @@ public protocol AppSessionStoring: Sendable {
         reason: AppTerminationReason,
         policy: AppSessionRetentionPolicy
     ) async throws
+    func pruneSessions(
+        referenceDate: Date,
+        policy: AppSessionRetentionPolicy
+    ) async throws -> [AppSessionRecord]
     func sessions() async throws -> [AppSessionRecord]
     func acknowledgeSession(id: UUID) async throws
     func deleteCompletedSessions() async throws
@@ -141,21 +145,46 @@ public actor JSONLSessionDiagnosticLogWriter: SessionDiagnosticLogWriting {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
+        try fileManager.setAttributes(
+            [.posixPermissions: 0o700],
+            ofItemAtPath: directory.path
+        )
 
         let temporaryURL = directory.appendingPathComponent(
             ".\(fileURL.lastPathComponent).\(UUID().uuidString).tmp"
         )
         defer { try? fileManager.removeItem(at: temporaryURL) }
         try data.write(to: temporaryURL, options: .atomic)
+        try fileManager.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: temporaryURL.path
+        )
         if fileManager.fileExists(atPath: fileURL.path) {
             _ = try fileManager.replaceItemAt(fileURL, withItemAt: temporaryURL)
         } else {
             try fileManager.moveItem(at: temporaryURL, to: fileURL)
         }
+        try fileManager.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: fileURL.path
+        )
     }
 }
 
 public actor AppSessionLifecycle {
+    private enum Phase {
+        case idle
+        case starting
+        case active
+        case finishing
+        case finished
+    }
+
+    private struct PendingFinish {
+        let reason: AppTerminationReason
+        let at: Date
+    }
+
     private let store: any AppSessionStoring
     private let logWriter: any SessionDiagnosticLogWriting
     private let appVersion: String
@@ -163,7 +192,9 @@ public actor AppSessionLifecycle {
     private let retentionPolicy: AppSessionRetentionPolicy
     private var currentSessionID: UUID?
     private var warningID: UUID?
-    private var finishAttempted = false
+    private var phase = Phase.idle
+    private var pendingFinish: PendingFinish?
+    private var finishWaiters: [CheckedContinuation<AppSessionSnapshot, Never>] = []
 
     public init(
         store: any AppSessionStoring,
@@ -180,6 +211,7 @@ public actor AppSessionLifecycle {
     }
 
     public func start(id: UUID = UUID(), at: Date = Date()) async -> AppSessionSnapshot {
+        phase = .starting
         do {
             let result = try await store.startSession(
                 id: id,
@@ -190,10 +222,17 @@ public actor AppSessionLifecycle {
             )
             currentSessionID = result.current.id
             warningID = result.recovered?.diagnosticAcknowledged == false ? result.recovered?.id : nil
-            finishAttempted = false
+            phase = .active
+            if pendingFinish != nil {
+                return await persistPendingFinish()
+            }
             return await refresh()
         } catch {
-            return restrictedSnapshot
+            phase = .idle
+            pendingFinish = nil
+            let snapshot = restrictedSnapshot
+            resumeFinishWaiters(with: snapshot)
+            return snapshot
         }
     }
 
@@ -201,21 +240,55 @@ public actor AppSessionLifecycle {
         reason: AppTerminationReason,
         at: Date = Date()
     ) async -> AppSessionSnapshot {
-        guard !finishAttempted, let currentSessionID else {
+        switch phase {
+        case .idle, .finished:
             return await refresh()
+        case .starting, .finishing:
+            latchFinish(reason: reason, at: at)
+            return await withCheckedContinuation { finishWaiters.append($0) }
+        case .active:
+            latchFinish(reason: reason, at: at)
+            return await persistPendingFinish()
         }
-        finishAttempted = true
+    }
+
+    private func latchFinish(reason: AppTerminationReason, at: Date) {
+        if pendingFinish == nil {
+            pendingFinish = PendingFinish(reason: reason, at: at)
+        }
+    }
+
+    private func persistPendingFinish() async -> AppSessionSnapshot {
+        guard let currentSessionID, let pendingFinish else {
+            let snapshot = await refresh()
+            resumeFinishWaiters(with: snapshot)
+            return snapshot
+        }
+        phase = .finishing
         do {
             try await store.finishSession(
                 id: currentSessionID,
-                endedAt: at,
-                reason: reason,
+                endedAt: pendingFinish.at,
+                reason: pendingFinish.reason,
                 policy: retentionPolicy
             )
-            return await refresh()
+            phase = .finished
+            self.pendingFinish = nil
+            let snapshot = await refresh()
+            resumeFinishWaiters(with: snapshot)
+            return snapshot
         } catch {
-            return restrictedSnapshot
+            phase = .active
+            let snapshot = restrictedSnapshot
+            resumeFinishWaiters(with: snapshot)
+            return snapshot
         }
+    }
+
+    private func resumeFinishWaiters(with snapshot: AppSessionSnapshot) {
+        let waiters = finishWaiters
+        finishWaiters.removeAll()
+        waiters.forEach { $0.resume(returning: snapshot) }
     }
 
     public func acknowledgeWarning() async -> AppSessionSnapshot {
@@ -239,30 +312,46 @@ public actor AppSessionLifecycle {
         }
     }
 
+    public func prune(at referenceDate: Date = Date()) async -> AppSessionSnapshot {
+        do {
+            let records = try await store.pruneSessions(
+                referenceDate: referenceDate,
+                policy: retentionPolicy
+            )
+            return await synchronize(records: records)
+        } catch {
+            return restrictedSnapshot
+        }
+    }
+
     private func refresh() async -> AppSessionSnapshot {
         do {
             let records = try await store.sessions()
-            let warning = warningID.flatMap { id in
-                records.first { $0.id == id && !$0.diagnosticAcknowledged }
-            }
-            do {
-                try await logWriter.synchronize(records: records.filter { $0.endedAt != nil })
-                return AppSessionSnapshot(
-                    records: records,
-                    warning: warning,
-                    logWriteFailed: false,
-                    persistenceRestricted: false
-                )
-            } catch {
-                return AppSessionSnapshot(
-                    records: records,
-                    warning: warning,
-                    logWriteFailed: true,
-                    persistenceRestricted: false
-                )
-            }
+            return await synchronize(records: records)
         } catch {
             return restrictedSnapshot
+        }
+    }
+
+    private func synchronize(records: [AppSessionRecord]) async -> AppSessionSnapshot {
+        let warning = warningID.flatMap { id in
+            records.first { $0.id == id && !$0.diagnosticAcknowledged }
+        }
+        do {
+            try await logWriter.synchronize(records: records.filter { $0.endedAt != nil })
+            return AppSessionSnapshot(
+                records: records,
+                warning: warning,
+                logWriteFailed: false,
+                persistenceRestricted: false
+            )
+        } catch {
+            return AppSessionSnapshot(
+                records: records,
+                warning: warning,
+                logWriteFailed: true,
+                persistenceRestricted: false
+            )
         }
     }
 

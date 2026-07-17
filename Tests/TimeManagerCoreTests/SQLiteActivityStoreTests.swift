@@ -174,6 +174,96 @@ final class SQLiteActivityStoreTests: XCTestCase {
         XCTAssertEqual(saved.filter { $0.endedAt == nil }.map(\.id), [currentID])
     }
 
+    func testLongRunningSessionCompletedNowIsRetainedByCompletionTime() async throws {
+        let store = try SQLiteActivityStore(path: ":memory:")
+        let day: TimeInterval = 86_400
+        let id = UUID()
+        let policy = AppSessionRetentionPolicy(maxAge: 30 * day, maxCount: 100)
+        _ = try await store.startSession(
+            id: id,
+            startedAt: Date(timeIntervalSince1970: 0),
+            appVersion: "1.0",
+            buildVersion: "1",
+            policy: policy
+        )
+
+        try await store.finishSession(
+            id: id,
+            endedAt: Date(timeIntervalSince1970: 40 * day),
+            reason: .systemTermination,
+            policy: policy
+        )
+
+        let saved = try await store.sessions()
+        XCTAssertEqual(saved.map(\.id), [id])
+        XCTAssertEqual(saved.first?.endedAt, Date(timeIntervalSince1970: 40 * day))
+    }
+
+    func testLongRunningSessionRecoveredNowIsRetainedByDetectionTime() async throws {
+        let store = try SQLiteActivityStore(path: ":memory:")
+        let day: TimeInterval = 86_400
+        let staleID = UUID()
+        let currentID = UUID()
+        let policy = AppSessionRetentionPolicy(maxAge: 30 * day, maxCount: 100)
+        _ = try await store.startSession(
+            id: staleID,
+            startedAt: Date(timeIntervalSince1970: 0),
+            appVersion: "1.0",
+            buildVersion: "1",
+            policy: policy
+        )
+
+        let result = try await store.startSession(
+            id: currentID,
+            startedAt: Date(timeIntervalSince1970: 40 * day),
+            appVersion: "1.0",
+            buildVersion: "2",
+            policy: policy
+        )
+
+        let saved = try await store.sessions()
+        XCTAssertEqual(result.recovered?.id, staleID)
+        XCTAssertEqual(Set(saved.map(\.id)), [staleID, currentID])
+    }
+
+    func testPruneSessionsReturnsPostPruneSnapshotAndPreservesActiveSession() async throws {
+        let store = try SQLiteActivityStore(path: ":memory:")
+        let day: TimeInterval = 86_400
+        let seedPolicy = AppSessionRetentionPolicy(maxAge: .greatestFiniteMagnitude, maxCount: 1_000)
+        let prunePolicy = AppSessionRetentionPolicy(maxAge: 30 * day, maxCount: 100)
+        let agedID = UUID()
+        let activeID = UUID()
+        _ = try await store.startSession(
+            id: agedID,
+            startedAt: Date(timeIntervalSince1970: 0),
+            appVersion: "1.0",
+            buildVersion: "1",
+            policy: seedPolicy
+        )
+        try await store.finishSession(
+            id: agedID,
+            endedAt: Date(timeIntervalSince1970: day),
+            reason: .userQuit,
+            policy: seedPolicy
+        )
+        _ = try await store.startSession(
+            id: activeID,
+            startedAt: Date(timeIntervalSince1970: 2 * day),
+            appVersion: "1.0",
+            buildVersion: "2",
+            policy: seedPolicy
+        )
+
+        let snapshot = try await store.pruneSessions(
+            referenceDate: Date(timeIntervalSince1970: 40 * day),
+            policy: prunePolicy
+        )
+
+        let persisted = try await store.sessions()
+        XCTAssertEqual(snapshot.map(\.id), [activeID])
+        XCTAssertEqual(persisted.map(\.id), [activeID])
+    }
+
     func testStartingSessionCapsCompletedSessionsAtMaximumCountWithoutAgePruning() async throws {
         let store = try SQLiteActivityStore(path: ":memory:")
         let seedPolicy = AppSessionRetentionPolicy(maxAge: .greatestFiniteMagnitude, maxCount: 1_000)

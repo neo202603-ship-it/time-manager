@@ -484,7 +484,7 @@ public final class AppModel: ObservableObject {
 
     private func scheduleMidnightBoundaries() async {
         guard let lifecycle else { return }
-        await lifecycle.replaceMidnightTask { [weak self, monitor, calendar] in
+        await lifecycle.replaceMidnightTask { [weak self, calendar] in
             while !Task.isCancelled {
                 let now = Date()
                 guard let midnight = calendar.nextDate(
@@ -499,11 +499,17 @@ public final class AppModel: ObservableObject {
                     return
                 }
                 guard !Task.isCancelled else { return }
-                await monitor.handleDayBoundary(at: midnight)
-                guard !Task.isCancelled else { return }
-                await self?.requestStatisticsRefresh(now: midnight)
+                await self?.handleMidnightBoundary(at: midnight)
             }
         }
+    }
+
+    func handleMidnightBoundary(at midnight: Date) async {
+        await monitor.handleDayBoundary(at: midnight)
+        guard !Task.isCancelled else { return }
+        apply(await sessionLifecycle.prune(at: midnight))
+        guard !Task.isCancelled else { return }
+        requestStatisticsRefresh(now: midnight)
     }
 
     private func removeLifecycleObservers() {

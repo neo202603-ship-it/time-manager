@@ -63,6 +63,31 @@ final class AppSessionDiagnosticsTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), Data())
     }
 
+    #if os(macOS)
+    func testJSONLSynchronizationReassertsPrivateDirectoryAndFilePermissions() async throws {
+        let fileManager = FileManager.default
+        let directory = fileManager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fileManager.removeItem(at: directory) }
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("session-termination.jsonl")
+        try Data("old".utf8).write(to: url)
+        try fileManager.setAttributes([.posixPermissions: 0o777], ofItemAtPath: directory.path)
+        try fileManager.setAttributes([.posixPermissions: 0o666], ofItemAtPath: url.path)
+        let writer = JSONLSessionDiagnosticLogWriter(fileURL: url)
+
+        try await writer.synchronize(records: [makeSession(reason: .userQuit)])
+
+        let directoryMode = try XCTUnwrap(
+            fileManager.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber
+        ).intValue & 0o777
+        let fileMode = try XCTUnwrap(
+            fileManager.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber
+        ).intValue & 0o777
+        XCTAssertEqual(directoryMode, 0o700)
+        XCTAssertEqual(fileMode, 0o600)
+    }
+    #endif
+
     func testFinishIsIdempotentAndSynchronizesCompletedSession() async {
         let store = SessionMemoryStore()
         let log = RecordingSessionLogWriter()
@@ -84,6 +109,53 @@ final class AppSessionDiagnosticsTests: XCTestCase {
         XCTAssertEqual(first.records.first?.terminationReason, .userQuit)
         XCTAssertEqual(second.records.first?.terminationReason, .userQuit)
         XCTAssertEqual(loggedRecords, first.records.filter { $0.endedAt != nil })
+    }
+
+    func testFinishRequestedDuringDelayedStartIsAppliedAfterStartCompletes() async {
+        let store = ControllableSessionStore(delaysStart: true)
+        let lifecycle = AppSessionLifecycle(
+            store: store,
+            logWriter: RecordingSessionLogWriter(),
+            appVersion: "1.0",
+            buildVersion: "2"
+        )
+        let id = UUID()
+        let start = Task {
+            await lifecycle.start(id: id, at: Date(timeIntervalSince1970: 10))
+        }
+        await store.waitUntilStartIsDelayed()
+
+        let firstFinish = Task {
+            await lifecycle.finish(reason: .userQuit, at: Date(timeIntervalSince1970: 20))
+        }
+        for _ in 0..<10 { await Task.yield() }
+        await store.releaseStart()
+
+        _ = await start.value
+        let firstSnapshot = await firstFinish.value
+        let finishReasons = await store.finishReasons
+        XCTAssertEqual(finishReasons, [.userQuit])
+        XCTAssertEqual(firstSnapshot.records.first?.terminationReason, .userQuit)
+    }
+
+    func testFailedFirstFinishRetainsFirstReasonAndLaterCallRetriesIt() async {
+        let store = ControllableSessionStore(finishFailuresRemaining: 1)
+        let lifecycle = AppSessionLifecycle(
+            store: store,
+            logWriter: RecordingSessionLogWriter(),
+            appVersion: "1.0",
+            buildVersion: "2"
+        )
+        _ = await lifecycle.start(id: UUID(), at: Date(timeIntervalSince1970: 10))
+
+        let failed = await lifecycle.finish(reason: .userQuit, at: Date(timeIntervalSince1970: 20))
+        let retried = await lifecycle.finish(reason: .systemTermination, at: Date(timeIntervalSince1970: 30))
+
+        let finishReasons = await store.finishReasons
+        XCTAssertTrue(failed.persistenceRestricted)
+        XCTAssertEqual(finishReasons, [.userQuit, .userQuit])
+        XCTAssertEqual(retried.records.first?.terminationReason, .userQuit)
+        XCTAssertEqual(retried.records.first?.endedAt, Date(timeIntervalSince1970: 20))
     }
 
     func testFinishPrunesToNewestCompletedLimitBeforeSynchronizingJSONL() async throws {
@@ -167,7 +239,7 @@ final class AppSessionDiagnosticsTests: XCTestCase {
 
         let snapshot = await lifecycle.finish(
             reason: .userQuit,
-            at: Date(timeIntervalSince1970: 10 * day + 1)
+            at: Date(timeIntervalSince1970: 10 * day + 2)
         )
         let loggedRecords = await log.lastRecords
 
@@ -217,6 +289,35 @@ final class AppSessionDiagnosticsTests: XCTestCase {
         XCTAssertEqual(snapshot.records.map(\.id), [activeID])
         XCTAssertEqual(loggedRecords, [])
         XCTAssertEqual(deleteCallCount, 1)
+    }
+
+    func testPruneAtReferenceDateSynchronizesAuthoritativeStoreSnapshot() async {
+        let day: TimeInterval = 86_400
+        let aged = makeSession(
+            startedAt: Date(timeIntervalSince1970: 0),
+            endedAt: Date(timeIntervalSince1970: day),
+            reason: .systemTermination
+        )
+        let retained = makeSession(
+            startedAt: Date(timeIntervalSince1970: 35 * day),
+            endedAt: Date(timeIntervalSince1970: 36 * day),
+            reason: .userQuit
+        )
+        let store = SessionMemoryStore(initialRecords: [aged, retained])
+        let log = RecordingSessionLogWriter()
+        let lifecycle = AppSessionLifecycle(
+            store: store,
+            logWriter: log,
+            appVersion: "1.0",
+            buildVersion: "2",
+            retentionPolicy: AppSessionRetentionPolicy(maxAge: 30 * day, maxCount: 100)
+        )
+
+        let snapshot = await lifecycle.prune(at: Date(timeIntervalSince1970: 40 * day))
+
+        let loggedRecords = await log.lastRecords
+        XCTAssertEqual(snapshot.records, [retained])
+        XCTAssertEqual(loggedRecords, [retained])
     }
 
     func testSQLiteSuccessAndJSONLFailurePreservesRecordsAndReportsLogFailure() async {
@@ -370,6 +471,24 @@ private actor SessionMemoryStore: AppSessionStoring {
         return records
     }
 
+    func pruneSessions(
+        referenceDate: Date,
+        policy: AppSessionRetentionPolicy
+    ) throws -> [AppSessionRecord] {
+        try checkFailure()
+        let cutoff = referenceDate.addingTimeInterval(-policy.maxAge)
+        records.removeAll { record in
+            guard let endedAt = record.endedAt else { return false }
+            return endedAt < cutoff
+        }
+        let completed = records.filter { $0.endedAt != nil }
+            .sorted { ($0.endedAt ?? .distantPast) > ($1.endedAt ?? .distantPast) }
+        let retainedIDs = Set(completed.prefix(max(0, policy.maxCount)).map(\.id))
+        records.removeAll { $0.endedAt != nil && !retainedIDs.contains($0.id) }
+        sortRecords()
+        return records
+    }
+
     func acknowledgeSession(id: UUID) throws {
         try checkFailure()
         acknowledgedIDs.append(id)
@@ -402,4 +521,85 @@ private actor SessionMemoryStore: AppSessionStoring {
             return $0.id.uuidString < $1.id.uuidString
         }
     }
+}
+
+private actor ControllableSessionStore: AppSessionStoring {
+    private var records: [AppSessionRecord] = []
+    private var startContinuation: CheckedContinuation<Void, Never>?
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private let delaysStart: Bool
+    private var finishFailuresRemaining: Int
+    private(set) var finishReasons: [AppTerminationReason] = []
+
+    init(delaysStart: Bool = false, finishFailuresRemaining: Int = 0) {
+        self.delaysStart = delaysStart
+        self.finishFailuresRemaining = finishFailuresRemaining
+    }
+
+    func startSession(
+        id: UUID,
+        startedAt: Date,
+        appVersion: String,
+        buildVersion: String,
+        policy: AppSessionRetentionPolicy
+    ) async -> AppSessionStartResult {
+        if delaysStart {
+            let waiters = startWaiters
+            startWaiters.removeAll()
+            waiters.forEach { $0.resume() }
+            await withCheckedContinuation { startContinuation = $0 }
+        }
+        let current = AppSessionRecord(
+            id: id,
+            startedAt: startedAt,
+            endedAt: nil,
+            terminationReason: nil,
+            appVersion: appVersion,
+            buildVersion: buildVersion,
+            diagnosticAcknowledged: false
+        )
+        records = [current]
+        return AppSessionStartResult(current: current, recovered: nil)
+    }
+
+    func waitUntilStartIsDelayed() async {
+        if startContinuation != nil { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+    }
+
+    func releaseStart() {
+        startContinuation?.resume()
+        startContinuation = nil
+    }
+
+    func finishSession(
+        id: UUID,
+        endedAt: Date,
+        reason: AppTerminationReason,
+        policy: AppSessionRetentionPolicy
+    ) throws {
+        finishReasons.append(reason)
+        if finishFailuresRemaining > 0 {
+            finishFailuresRemaining -= 1
+            throw SessionTestError.expected
+        }
+        guard let record = records.first, record.id == id, record.endedAt == nil else { return }
+        records = [AppSessionRecord(
+            id: record.id,
+            startedAt: record.startedAt,
+            endedAt: endedAt,
+            terminationReason: reason,
+            appVersion: record.appVersion,
+            buildVersion: record.buildVersion,
+            diagnosticAcknowledged: record.diagnosticAcknowledged
+        )]
+    }
+
+    func sessions() -> [AppSessionRecord] { records }
+    func pruneSessions(
+        referenceDate: Date,
+        policy: AppSessionRetentionPolicy
+    ) -> [AppSessionRecord] { records }
+    func acknowledgeSession(id: UUID) {}
+    func deleteCompletedSessions() { records.removeAll { $0.endedAt != nil } }
 }
