@@ -180,6 +180,36 @@ final class ActivityMonitorTests: XCTestCase {
         XCTAssertFalse(state.isTracking)
     }
 
+    func testEmergencyStopDoesNotJoinBlockedPollAndRejectsStaleObservation() async {
+        let clock = FakeClock(wall: Date(timeIntervalSince1970: 1_000), monotonic: 0)
+        let apps = FirstThenBlockingApps(first: codex, blocked: safari)
+        let writer = MemoryWriter()
+        let sleeper = GateSleeper()
+        let monitor = makeMonitor(clock: clock, apps: apps, writer: writer, sleeper: sleeper)
+        await monitor.start()
+        await sleeper.waitUntilCallCount(1)
+        clock.advance(by: 5)
+        await sleeper.releaseOne()
+        await apps.waitUntilBlocked()
+
+        let startedAt = ContinuousClock.now
+        let flushed = await monitor.emergencyStop(flushTimeout: .seconds(1))
+        let elapsed = ContinuousClock.now - startedAt
+        let stateAfterEmergencyStop = await monitor.state
+        let savedAfterEmergencyStop = await writer.saved
+
+        XCTAssertTrue(flushed)
+        XCTAssertLessThan(elapsed, .seconds(1))
+        XCTAssertFalse(stateAfterEmergencyStop.isTracking)
+        XCTAssertEqual(savedAfterEmergencyStop.map(\.identity), [codex])
+
+        await apps.releaseBlocked()
+        await apps.waitUntilCompleted()
+        for _ in 0..<20 { await Task.yield() }
+        let savedAfterStalePollCompleted = await writer.saved
+        XCTAssertEqual(savedAfterStalePollCompleted.map(\.identity), [codex])
+    }
+
     func testStartCreatesOnlyOnePollingLoop() async {
         let sleeper = GateSleeper()
         let fixture = Fixture(app: codex, sleeper: sleeper)
@@ -453,6 +483,42 @@ private actor BlockingApps: FrontmostAppProviding {
         let pending = waiters
         waiters.removeAll()
         pending.forEach { $0.resume() }
+    }
+}
+
+private actor FirstThenBlockingApps: FrontmostAppProviding {
+    private let first: ActivityIdentity
+    private let blocked: ActivityIdentity
+    private var requestCount = 0
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var isBlocked = false
+    private var completed = false
+
+    init(first: ActivityIdentity, blocked: ActivityIdentity) {
+        self.first = first
+        self.blocked = blocked
+    }
+
+    func currentApp() async -> ActivityIdentity? {
+        requestCount += 1
+        if requestCount == 1 { return first }
+        isBlocked = true
+        await withCheckedContinuation { waiter = $0 }
+        completed = true
+        return blocked
+    }
+
+    func waitUntilBlocked() async {
+        while !isBlocked { await Task.yield() }
+    }
+
+    func releaseBlocked() {
+        waiter?.resume()
+        waiter = nil
+    }
+
+    func waitUntilCompleted() async {
+        while !completed { await Task.yield() }
     }
 }
 

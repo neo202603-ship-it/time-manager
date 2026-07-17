@@ -471,7 +471,7 @@ public final class AppModel: ObservableObject {
             let stopped = DispatchSemaphore(value: 0)
             Task.detached {
                 await monitor.setStateHandler(nil)
-                let flushed = await monitor.stop(flushTimeout: .seconds(3))
+                let flushed = await monitor.emergencyStop(flushTimeout: .seconds(3))
                 _ = await sessionLifecycle.finish(
                     reason: flushed ? .systemTermination : .persistenceDelayed
                 )

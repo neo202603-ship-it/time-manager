@@ -263,6 +263,21 @@ public actor ActivityMonitor {
         return flushed
     }
 
+    public func emergencyStop(flushTimeout: Duration) async -> Bool {
+        guard mode != .stopped else {
+            return await writer.flush(timeout: flushTimeout)
+        }
+
+        mode = .stopped
+        publish(isTracking: false, clearCurrentActivity: true)
+        let task = loopTask
+        loopTask = nil
+        loopID = nil
+        task?.cancel()
+        await emit(.terminate)
+        return await writer.flush(timeout: flushTimeout)
+    }
+
     private func runLoop(id: UUID) async {
         while !Task.isCancelled {
             await tick()

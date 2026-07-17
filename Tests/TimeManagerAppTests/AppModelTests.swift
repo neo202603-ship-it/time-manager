@@ -447,6 +447,30 @@ final class AppModelTests: XCTestCase {
         await model.shutdown(reason: .systemTermination)
     }
 
+    func testSystemTerminationFallbackDoesNotJoinPollingProviderWaitingOnMainActor() async {
+        let frontmostApp = MainActorWaitingFrontmostApp()
+        let finishProbe = EmergencyTerminationProbe()
+        let diagnostics = makeDiagnostics(finishProbe: finishProbe)
+        let model = AppModel(
+            monitor: makeMonitor(writer: AppMemoryWriter(), frontmostApp: frontmostApp),
+            calendar: utcCalendar,
+            loadStatistics: { _ in nil },
+            sessionLifecycle: diagnostics.lifecycle,
+            installsLifecycleObservers: true
+        )
+        model.start()
+        await frontmostApp.waitUntilStarted()
+        await frontmostApp.releaseToMainActor()
+
+        let startedAt = ContinuousClock.now
+        NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+        let elapsed = ContinuousClock.now - startedAt
+
+        XCTAssertLessThan(elapsed, .seconds(1))
+        XCTAssertEqual(finishProbe.reasons, [.systemTermination])
+        await model.shutdown(reason: .systemTermination)
+    }
+
     func testRuleRowModelSynchronizesCandidateAndRollsBackRejectedSave() async {
         let original = RuleCandidate(
             scope: .app,
@@ -491,11 +515,12 @@ final class AppModelTests: XCTestCase {
 
     private func makeMonitor(
         writer: any ActivityIntervalWriting,
-        clock: any ActivityMonitorClock = AppFakeClock()
+        clock: any ActivityMonitorClock = AppFakeClock(),
+        frontmostApp: any FrontmostAppProviding = AppFakeApps()
     ) -> ActivityMonitor {
         ActivityMonitor(
             clock: clock,
-            frontmostApp: AppFakeApps(),
+            frontmostApp: frontmostApp,
             idleTime: AppFakeIdle(),
             browserDomain: AppFakeBrowser(),
             writer: writer,
@@ -857,6 +882,28 @@ private actor MainActorWaitingRefresh {
         started = true
         await withCheckedContinuation { continuation = $0 }
         await MainActor.run {}
+    }
+
+    func waitUntilStarted() async {
+        while !started { await Task.yield() }
+    }
+
+    func releaseToMainActor() {
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+private actor MainActorWaitingFrontmostApp: FrontmostAppProviding {
+    private var started = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func currentApp() async -> ActivityIdentity? {
+        started = true
+        await withCheckedContinuation { continuation = $0 }
+        return await MainActor.run {
+            ActivityIdentity(appBundleID: "com.openai.codex", appName: "Codex", domain: nil)
+        }
     }
 
     func waitUntilStarted() async {
