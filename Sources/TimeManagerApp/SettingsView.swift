@@ -1,8 +1,10 @@
 import SwiftUI
+import TimeManagerCore
 
 struct SettingsView: View {
     @ObservedObject var model: AppModel
     @State private var confirmsDeletion = false
+    @State private var confirmsDiagnosticDeletion = false
 
     var body: some View {
         Form {
@@ -45,6 +47,50 @@ struct SettingsView: View {
                 .font(.caption)
             }
 
+            Section("종료 진단") {
+                if let message = model.sessionDiagnosticMessage {
+                    Text(message)
+                        .foregroundStyle(.orange)
+                        .accessibilityLabel("종료 진단 알림: \(message)")
+                }
+
+                if completedSessions.isEmpty {
+                    Text("종료 기록이 없습니다.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(completedSessions) { session in
+                        if let endedAt = session.endedAt,
+                           let reason = session.terminationReason {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(AppSessionPresentation.title(for: reason))
+                                        .font(.body.weight(.medium))
+                                    Spacer()
+                                    Text(endedAt, format: .dateTime.year().month().day().hour().minute())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text("버전 \(session.appVersion) (\(session.buildVersion))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .accessibilityElement(children: .combine)
+                            .accessibilityLabel(
+                                "\(AppSessionPresentation.accessibilityLabel(for: reason)), "
+                                    + "\(endedAt.formatted(date: .long, time: .shortened)), "
+                                    + "버전 \(session.appVersion), 빌드 \(session.buildVersion)"
+                            )
+                        }
+                    }
+                }
+
+                Button("종료 진단 기록 삭제", role: .destructive) {
+                    confirmsDiagnosticDeletion = true
+                }
+                Text("최근 30일 또는 100건까지 Mac에만 보관합니다.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("데이터") {
                 Button("전체 활동 기록 삭제", role: .destructive) { confirmsDeletion = true }
                 Text("분류 규칙은 유지하고 활동 기록만 삭제합니다.")
@@ -57,7 +103,7 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .padding(16)
-        .frame(width: 520, height: 390)
+        .frame(width: 520, height: 560)
         .onAppear { model.refreshLoginItemStatus() }
         .alert("로그인할 때 시간관리를 자동으로 실행할까요?", isPresented: suggestionBinding) {
             Button("자동 실행 사용") { model.recordLoginItemSuggestionChoice(enabled: true) }
@@ -73,6 +119,20 @@ struct SettingsView: View {
         } message: {
             Text("삭제한 활동 기록은 복구할 수 없습니다. 분류 규칙은 유지됩니다.")
         }
+        .confirmationDialog("종료 진단 기록을 삭제할까요?", isPresented: $confirmsDiagnosticDeletion) {
+            Button("종료 진단 기록 삭제", role: .destructive) {
+                Task { await model.deleteSessionDiagnostics() }
+            }
+            Button("취소", role: .cancel) {}
+        } message: {
+            Text("삭제한 종료 진단 기록은 복구할 수 없습니다. 활동 기록은 유지됩니다.")
+        }
+    }
+
+    private var completedSessions: [AppSessionRecord] {
+        model.sessionHistory
+            .filter { $0.endedAt != nil && $0.terminationReason != nil }
+            .sorted { ($0.endedAt ?? .distantPast) > ($1.endedAt ?? .distantPast) }
     }
 
     private var loginItemStatus: String {

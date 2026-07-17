@@ -60,6 +60,34 @@ public enum ActivityFormatting {
     }
 }
 
+public enum AppSessionPresentation {
+    public static func title(for reason: AppTerminationReason) -> String {
+        switch reason {
+        case .userQuit: "사용자 종료"
+        case .systemTermination: "시스템 정상 종료"
+        case .persistenceDelayed: "종료 중 저장 지연"
+        case .abnormalInferred: "비정상 종료 감지"
+        }
+    }
+
+    public static func detail(for reason: AppTerminationReason) -> String {
+        switch reason {
+        case .userQuit:
+            "사용자가 앱을 정상적으로 종료했습니다."
+        case .systemTermination:
+            "시스템이 앱을 정상적으로 종료했습니다."
+        case .persistenceDelayed:
+            "종료 중 활동 기록 저장이 지연되었습니다."
+        case .abnormalInferred:
+            "이전 실행은 정상적으로 종료되지 않았습니다. 원인은 추정되며 강제 종료, 크래시 또는 전원 중단일 수 있습니다."
+        }
+    }
+
+    public static func accessibilityLabel(for reason: AppTerminationReason) -> String {
+        "\(title(for: reason)). \(detail(for: reason))"
+    }
+}
+
 public enum ActivityPresentation {
     public static func topActivities(_ activities: [ActivityTotal], limit: Int = 5) -> [ActivityTotal] {
         activities

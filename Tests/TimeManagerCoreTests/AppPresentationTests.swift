@@ -2,6 +2,24 @@ import XCTest
 @testable import TimeManagerCore
 
 final class AppPresentationTests: XCTestCase {
+    func testTerminationReasonsHaveHonestLocalizedCopy() {
+        XCTAssertEqual(AppSessionPresentation.title(for: .userQuit), "사용자 종료")
+        XCTAssertEqual(AppSessionPresentation.title(for: .systemTermination), "시스템 정상 종료")
+        XCTAssertEqual(AppSessionPresentation.title(for: .persistenceDelayed), "종료 중 저장 지연")
+        XCTAssertEqual(AppSessionPresentation.title(for: .abnormalInferred), "비정상 종료 감지")
+        XCTAssertTrue(
+            AppSessionPresentation.detail(for: .abnormalInferred)
+                .contains("강제 종료, 크래시 또는 전원 중단")
+        )
+    }
+
+    func testTerminationAccessibilityLabelUsesStableTitleAndDetail() {
+        XCTAssertEqual(
+            AppSessionPresentation.accessibilityLabel(for: .abnormalInferred),
+            "비정상 종료 감지. 이전 실행은 정상적으로 종료되지 않았습니다. 원인은 추정되며 강제 종료, 크래시 또는 전원 중단일 수 있습니다."
+        )
+    }
+
     func testDurationAndUnavailableScoreFormatting() {
         XCTAssertEqual(ActivityFormatting.duration(4 * 3600 + 12 * 60), "4시간 12분")
         XCTAssertEqual(ActivityFormatting.duration(52 * 60), "52분")

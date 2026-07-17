@@ -15,6 +15,9 @@ struct MenuBarView: View {
 
     private var dashboard: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if model.terminationWarning != nil {
+                terminationWarningBanner
+            }
             trackingHeader
             currentActivityCard
 
@@ -46,6 +49,28 @@ struct MenuBarView: View {
         } message: {
             Text("나중에 설정에서 언제든 변경할 수 있습니다.")
         }
+    }
+
+    private var terminationWarningBanner: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("이전 실행이 정상적으로 종료되지 않았습니다.")
+                    .font(.subheadline.bold())
+                Text("강제 종료, 크래시 또는 전원 중단일 수 있습니다.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("닫기", systemImage: "xmark") {
+                Task { await model.dismissTerminationWarning() }
+            }
+            .labelStyle(.iconOnly)
+        }
+        .padding(10)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .combine)
     }
 
     private var suggestionBinding: Binding<Bool> {
